@@ -5,12 +5,16 @@
 #include <openssl/aes.h>
 #include <openssl/chacha.h>
 #include <openssl/crypto.h>
+#include <openssl/curve25519.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
+#include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 
 #include <cstring>
+#include <type_traits>
 
 #include "cq/crypto/crypto.h"
 
@@ -211,5 +215,80 @@ bool constant_time_equal(Bytes a, Bytes b) noexcept {
 }
 
 void secure_zero(MutBytes b) noexcept { OPENSSL_cleanse(b.data(), b.size()); }
+
+// ---- Hashing ------------------------------------------------------------------
+
+Status digest(Hash h, Bytes in, MutBytes out) noexcept {
+  unsigned len = 0;
+  if (out.size() != hash_len(h) || !EVP_Digest(in.data(), in.size(), out.data(), &len, md(h), nullptr) ||
+      len != out.size())
+    return fail(Error::CryptoFail);
+  return {};
+}
+
+Status hmac(Hash h, Bytes key, Bytes data, MutBytes out) noexcept {
+  unsigned len = 0;
+  if (out.size() != hash_len(h) ||
+      !HMAC(md(h), key.data(), key.size(), data.data(), data.size(), out.data(), &len) || len != out.size())
+    return fail(Error::CryptoFail);
+  return {};
+}
+
+static_assert(sizeof(SHA256_CTX) <= 256 && sizeof(SHA512_CTX) <= 256);
+static_assert(alignof(SHA256_CTX) <= 8 && alignof(SHA512_CTX) <= 8);
+static_assert(std::is_trivially_copyable_v<SHA256_CTX> && std::is_trivially_copyable_v<SHA512_CTX>);
+
+TranscriptHash::TranscriptHash(Hash h) noexcept : hash_(h) {
+  if (h == Hash::Sha384)
+    SHA384_Init(reinterpret_cast<SHA512_CTX*>(state_.data()));
+  else
+    SHA256_Init(reinterpret_cast<SHA256_CTX*>(state_.data()));
+}
+
+void TranscriptHash::update(Bytes b) noexcept {
+  if (hash_ == Hash::Sha384)
+    SHA384_Update(reinterpret_cast<SHA512_CTX*>(state_.data()), b.data(), b.size());
+  else
+    SHA256_Update(reinterpret_cast<SHA256_CTX*>(state_.data()), b.data(), b.size());
+}
+
+MutBytes TranscriptHash::current(MutBytes out) const noexcept {
+  const size_t n = size();
+  if (out.size() < n) return {};
+  if (hash_ == Hash::Sha384) {
+    SHA512_CTX c;
+    std::memcpy(&c, state_.data(), sizeof(c));
+    SHA384_Final(out.data(), &c);
+  } else {
+    SHA256_CTX c;
+    std::memcpy(&c, state_.data(), sizeof(c));
+    SHA256_Final(out.data(), &c);
+  }
+  return out.first(n);
+}
+
+// ---- X25519 -------------------------------------------------------------------
+
+Status x25519_keygen(Secret& private_key, X25519Public& public_key) noexcept {
+  MutBytes priv = private_key.resize(kX25519Len);
+  X25519_keypair(public_key.data(), priv.data());
+  return {};
+}
+
+Status x25519_public(Bytes private_key, X25519Public& public_key) noexcept {
+  if (private_key.size() != kX25519Len) return fail(Error::CryptoFail);
+  X25519_public_from_private(public_key.data(), private_key.data());
+  return {};
+}
+
+Status x25519(Bytes private_key, Bytes peer_public, Secret& shared) noexcept {
+  if (private_key.size() != kX25519Len || peer_public.size() != kX25519Len) return fail(Error::CryptoFail);
+  MutBytes out = shared.resize(kX25519Len);
+  if (!X25519(out.data(), private_key.data(), peer_public.data())) {
+    secure_zero(out);
+    return fail(Error::CryptoFail);
+  }
+  return {};
+}
 
 }  // namespace cq::crypto

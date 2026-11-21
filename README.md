@@ -5,9 +5,10 @@ library. The plan is in `../dart-apache/docs/24-cpp-quic-port-plan.md`. This
 library is the QUIC/HTTP/3 core of the C++ dart-apache port described in doc 23.
 
 The Dart sources are the semantic reference and are never modified. The tests
-use the RFC vectors instead (RFC 9000, RFC 9001, and RFC 9369 Appendix A).
+use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
+RFC 8448 TLS 1.3 traces).
 
-## Status (sprint 1)
+## Status (sprints 1-2)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -18,9 +19,12 @@ use the RFC vectors instead (RFC 9000, RFC 9001, and RFC 9369 Appendix A).
 | Transport parameters | `cq/wire/transport_params.h` | |
 | Crypto provider | `cq/crypto/crypto.h` | AWS-LC (AES-GCM, ChaCha20-Poly1305, HKDF, AES-ECB/ChaCha20 HP) |
 | Packet protection, Initial keys, key update, Retry | `cq/crypto/packet_protection.h` | RFC 9001 and RFC 9369 Appendix A vectors pass |
+| Signatures, X25519, transcript hash | `cq/crypto/signature.h`, `cq/crypto/crypto.h` | ECDSA P-256 and RSA-PSS tested (P-384 implemented, untested); self-signed test certificates |
+| TLS 1.3 handshake (sprint 2) | `cq/tls/server.h`, `cq/tls/client.h` | Sans-I/O; full 1-RTT handshake; RFC 8448 section 3 trace passes byte for byte |
+| CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
 
-Next: TLS 1.3 handshake, connection state machine, recovery, and
-congestion control (Q3 onward in doc 24).
+Next: PSK resumption, 0-RTT and HelloRetryRequest (Q4b), then the connection
+state machine (Q7), streams (Q5), and recovery (Q6).
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -62,13 +66,15 @@ build\mingw-release\fuzz_unprotect.exe --iterations=1000000 --seed=42 fuzz\corpu
 - `tests/vectors/rfc_packet_vectors.inc`:
   `python tools/extract_rfc_vectors.py rfc9001.txt rfc9369.txt tests/vectors/rfc_packet_vectors.inc`
   (inputs from https://www.rfc-editor.org/rfc/).
+- `tests/vectors/rfc8448_vectors.inc`:
+  `python tools/extract_rfc8448_vectors.py rfc8448.txt tests/vectors/rfc8448_vectors.inc`.
 - `fuzz/corpus/`: `python tools/make_fuzz_corpus.py`.
 
 ## Layout
 
 ```
 include/cq/        public headers (no third-party includes)
-src/core|wire|crypto/
+src/core|wire|crypto|tls/
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus
 tools/             dependency fetch and generators

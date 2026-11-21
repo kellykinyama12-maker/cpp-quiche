@@ -18,6 +18,7 @@ const char* to_string(Error e) noexcept {
     case Error::FinalSize: return "FinalSize";
     case Error::StreamLimit: return "StreamLimit";
     case Error::IdLimit: return "IdLimit";
+    case Error::TlsAlert: return "TlsAlert";
   }
   return "Unknown";
 }
@@ -34,6 +35,7 @@ uint64_t transport_error_code(Error e) noexcept {
     case Error::InvalidTransportParam: return 0x08;  // TRANSPORT_PARAMETER_ERROR
     case Error::IdLimit: return 0x09;                // CONNECTION_ID_LIMIT_ERROR
     case Error::CryptoBufferExceeded: return 0x0d;   // CRYPTO_BUFFER_EXCEEDED
+    case Error::TlsAlert: return 0x0150;             // CRYPTO_ERROR(internal_error); prefer the session alert
     case Error::InvalidPacket:
     case Error::InvalidVersion:
     case Error::CryptoFail:

@@ -32,11 +32,19 @@ add_library(cq STATIC
   src/wire/frame.cpp
   src/wire/transport_params.cpp
   src/crypto/awslc_provider.cpp
+  src/crypto/awslc_signature.cpp
   src/crypto/packet_protection.cpp
+  src/tls/alert.cpp
+  src/tls/messages.cpp
+  src/tls/key_schedule.cpp
+  src/tls/handshake_reader.cpp
+  src/tls/session.cpp
+  src/tls/server.cpp
+  src/tls/client.cpp
 )
 add_library(cq::cq ALIAS cq)
 target_include_directories(cq PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-# AWS-LC is an implementation detail: only awslc_provider.cpp includes it.
+# AWS-LC is an implementation detail: only src/crypto/awslc_*.cpp include it.
 target_link_libraries(cq PRIVATE crypto)
 
 set(CQ_WARNINGS
@@ -75,6 +83,8 @@ if(CQ_BUILD_TESTS)
     tests/test_frame.cpp
     tests/test_transport_params.cpp
     tests/test_crypto_rfc.cpp
+    tests/test_tls_rfc8448.cpp
+    tests/test_tls_handshake.cpp
   )
   target_include_directories(cq_tests PRIVATE tests)
   target_link_libraries(cq_tests PRIVATE cq Catch2::Catch2WithMain)
@@ -88,7 +98,8 @@ endif()
 
 # ---- Fuzzing ---------------------------------------------------------------------
 if(CQ_BUILD_FUZZ)
-  set(CQ_FUZZ_TARGETS fuzz_frame fuzz_packet_header fuzz_transport_params fuzz_unprotect)
+  set(CQ_FUZZ_TARGETS fuzz_frame fuzz_packet_header fuzz_transport_params fuzz_unprotect
+                      fuzz_tls_messages fuzz_handshake_reader)
   foreach(t IN LISTS CQ_FUZZ_TARGETS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32)
       add_executable(${t} fuzz/${t}.cpp)

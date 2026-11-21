@@ -94,4 +94,38 @@ Status random_bytes(MutBytes out) noexcept;
 bool constant_time_equal(Bytes a, Bytes b) noexcept;
 void secure_zero(MutBytes b) noexcept;
 
+// ---- Hashing ------------------------------------------------------------------
+
+// `out.size()` must equal hash_len(h).
+Status digest(Hash h, Bytes in, MutBytes out) noexcept;
+Status hmac(Hash h, Bytes key, Bytes data, MutBytes out) noexcept;
+
+// Running TLS transcript hash. Trivially copyable (the provider state lives in
+// inline storage), so snapshots are cheap and cannot fail.
+class TranscriptHash {
+ public:
+  explicit TranscriptHash(Hash h) noexcept;
+  Hash hash() const noexcept { return hash_; }
+  size_t size() const noexcept { return hash_len(hash_); }
+  void update(Bytes b) noexcept;
+  // Digest of everything added so far; the running state is unchanged.
+  // `out.size()` must be at least size(); returns the digest prefix.
+  MutBytes current(MutBytes out) const noexcept;
+
+ private:
+  Hash hash_;
+  alignas(8) std::array<uint8_t, 256> state_{};
+};
+
+// ---- X25519 (RFC 7748) ----------------------------------------------------------
+
+inline constexpr size_t kX25519Len = 32;
+using X25519Public = std::array<uint8_t, kX25519Len>;
+
+Status x25519_keygen(Secret& private_key, X25519Public& public_key) noexcept;
+// Public key for an existing private key (deterministic tests).
+Status x25519_public(Bytes private_key, X25519Public& public_key) noexcept;
+// Fails with CryptoFail for a low-order peer key (all-zero shared secret).
+Status x25519(Bytes private_key, Bytes peer_public, Secret& shared) noexcept;
+
 }  // namespace cq::crypto

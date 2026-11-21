@@ -23,6 +23,9 @@ enum class Error : uint8_t {
   FinalSize,
   StreamLimit,
   IdLimit,
+  // A TLS handshake failure; the session's alert() has the TLS alert, sent as
+  // CRYPTO_ERROR 0x0100 + alert.
+  TlsAlert,
 };
 
 const char* to_string(Error e) noexcept;
@@ -51,10 +54,12 @@ inline std::unexpected<Error> fail(Error e) noexcept { return std::unexpected(e)
   decl = std::move(*tmp)
 #define CQ_TRY(decl, expr) CQ_TRY_IMPL_(CQ_CONCAT_(cq_try_, __LINE__), decl, expr)
 
-// CQ_CHECK(expr): propagates the error of a Status or Result<T>.
-#define CQ_CHECK(expr)                                \
+// CQ_CHECK(expr): propagates the error of a Status or Result<T>. The
+// temporary is uniquely named so nested uses (e.g. in lambdas) do not shadow.
+#define CQ_CHECK_IMPL_(tmp, expr)                     \
   do {                                                \
-    auto cq_check_ = (expr);                          \
-    if (!cq_check_) [[unlikely]]                      \
-      return std::unexpected(cq_check_.error());      \
+    auto tmp = (expr);                                \
+    if (!tmp) [[unlikely]]                            \
+      return std::unexpected(tmp.error());            \
   } while (0)
+#define CQ_CHECK(expr) CQ_CHECK_IMPL_(CQ_CONCAT_(cq_check_, __COUNTER__), expr)

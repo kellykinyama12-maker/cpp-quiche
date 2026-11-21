@@ -36,10 +36,31 @@ a bug.
 | Primitives | Dart `pointycastle` and `crypto` packages | AWS-LC through `cq/crypto/crypto.h` | Vetted, constant-time, assembly-accelerated |
 | Secrets | GC-managed lists | `Secret`/`KeyMaterial` are zeroized on destruction | Key hygiene |
 | Retry tag compare | Constant-time XOR loop | `CRYPTO_memcmp` | Same property, provider primitive |
-| ServerHello random | Built from `DateTime.now()` (defect) | Must use `crypto::random_bytes` (Q3) | Security fix; the Dart defect is reported, not changed here |
+| ServerHello random | Built from `DateTime.now()` (defect D1) | `crypto::random_bytes`; tests can inject a `RandomSource` | Security fix; the Dart defect is reported, not changed here |
+| Signatures, X.509 | `pointycastle`, own DER parser (`cert_utils.dart`) | AWS-LC EVP and X509 (`cq/crypto/signature.h`) | Vetted parsing and constant-time signing |
+
+## TLS 1.3 (`cq/tls/`)
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| CRYPTO reassembly | Parses whatever bytes are contiguous into a 4096-byte scratch buffer (D6) | `HandshakeReader` yields only complete messages; bounded buffer gives `CryptoBufferExceeded` | RFC 9000 sections 7.5 and 19.6 |
+| Server cipher suites | 0x1301 only (`buildServerHelloFromClientHello`) | 0x1301, 0x1302, 0x1303 in configurable server preference order | The client side already supported all three |
+| ALPN | Server echoes its configured protocol; client does not enforce (D7) | Server selects by its preference; no overlap or a missing extension is `no_application_protocol`; client rejects an unoffered or missing protocol | RFC 9001 section 8.1, RFC 7301 |
+| Missing `quic_transport_parameters` | Ignored (null check) | `missing_extension` on both sides | RFC 9001 section 8.2 |
+| Non-empty `legacy_session_id` | Accepted; ServerHello echoes empty | `illegal_parameter` | RFC 9001 section 8.4 (the RFC suggests PROTOCOL_VIOLATION; an alert keeps the session API alert-only) |
+| No X25519 key share | `StateError` | `handshake_failure` (HelloRetryRequest not implemented; same as Dart) | HRR deferred |
+| Application secrets | Installed first from a placeholder transcript, then re-derived (D8) | Derived once, after the server Finished | RFC 8446 section 7.1 |
+| Messages across a key change | Not checked | `unexpected_message` | RFC 8446 section 5.1 |
+| Errors | `StateError`/`FormatException` | `Error::TlsAlert` plus `Session::alert()`, sent as CRYPTO_ERROR 0x100 + alert | RFC 9001 section 4.8 |
+| Client certificate checks | Built in: CertificateVerify, hostname, validity, optional `TrustStore` chain | CertificateVerify built in; chain, hostname and validity go through a mandatory `CertificateVerifier` callback | No silent default trust policy; built-in WebPKI validation is planned |
+| Debug output | `print` of the certificate hash per handshake (D3) | None | Hot path, information leak |
+
+Not yet ported in TLS: PSK resumption and 0-RTT (`resumption.dart`,
+`ticket_store.dart`), issuing NewSessionTicket (the client accepts and
+ignores tickets), HelloRetryRequest, secp256r1 key exchange, client
+authentication, and built-in chain validation.
 
 ## Not yet ported
 
-TLS handshake, crypto stream assembly, connection, recovery, congestion
-control, streams and flow control, path validation, HTTP/3, and QPACK. See doc
-24 phases Q3-Q10.
+Connection, recovery, congestion control, streams and flow control, path
+validation, HTTP/3, and QPACK. See doc 24 phases Q5-Q10.

@@ -9,10 +9,11 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 INC = ROOT / "tests" / "vectors" / "rfc_packet_vectors.inc"
+INC_8448 = ROOT / "tests" / "vectors" / "rfc8448_vectors.inc"
 
 
-def vectors():
-    text = INC.read_text(encoding="utf-8")
+def vectors(path=INC):
+    text = path.read_text(encoding="utf-8")
     out = {}
     for m in re.finditer(r"std::string_view (\w+) =((?:\s*\"[0-9a-f]*\")+);", text):
         out[m.group(1)] = bytes.fromhex("".join(re.findall(r"\"([0-9a-f]*)\"", m.group(2))))
@@ -48,6 +49,21 @@ def main():
     write("fuzz_transport_params", "server", b"\x00" + bytes.fromhex(
         "0008010203040506070802100000000000000000000000000000000001048000753003024580"
         "0e0104" "0f04a1a2a3a4" "1002b1b2" "20027fff"))
+
+    # TLS messages (RFC 8448): selector, then the message body (no header).
+    t = vectors(INC_8448)
+    for sel, name in enumerate(("client_hello", "server_hello", "encrypted_extensions", "certificate",
+                                "certificate_verify")):
+        write("fuzz_tls_messages", name, bytes([sel]) + t[name][4:])
+    write("fuzz_tls_messages", "server_client_hello", b"\x05" + t["client_hello"])
+
+    # Reassembly: the RFC 8448 server flight, delivered in two overlapping,
+    # out-of-order chunks: (offset u16, length u8, bytes).
+    flight = (t["encrypted_extensions"] + t["certificate"])[:300]
+    ops = b""
+    for off, ln in ((100, 200), (0, 120), (90, 30)):
+        ops += off.to_bytes(2, "big") + bytes([ln]) + flight[off:off + ln]
+    write("fuzz_handshake_reader", "rfc8448_flight", ops)
 
 
 if __name__ == "__main__":

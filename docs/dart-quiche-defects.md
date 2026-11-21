@@ -15,6 +15,9 @@ Intentional behavior differences that are not defects are listed in
 | D3 | Low | TLS | Library code prints certificate hashes on every handshake |
 | D4 | Low | Frames | CONNECTION_CLOSE (0x1c) is rejected in 0-RTT packets |
 | D5 | Latent | Frames | Retry and Version Negotiation packet types fall through to the Initial frame rules |
+| D6 | Medium | TLS driver | A ClientHello split across Initial packets is parsed before it is complete |
+| D7 | Medium | TLS | The server does not negotiate ALPN; it echoes its configured protocol |
+| D8 | Latent | TLS driver | 1-RTT keys are first installed from a placeholder transcript |
 
 ## D1. ServerHello random comes from the clock
 
@@ -118,6 +121,67 @@ packet types, but a future caller could.
 `PacketType.versionNegotiation`.
 
 **cpp-quiche:** no frames are allowed in those packet types.
+
+## D6. A ClientHello split across Initial packets is parsed early
+
+**Location:** `lib/src/tls_driver.dart`, `TlsServerDriver.poll`, lines 121-131.
+The client Finished path at lines 241-251 has the same pattern.
+
+The driver calls `recv.ready()`, which is true as soon as any contiguous bytes
+are available (`recv_buf.dart:53-56`). It then emits at most 4096 bytes into a
+scratch buffer and parses the result as a complete ClientHello. Nothing checks
+the 24-bit handshake length against the number of bytes received.
+
+**Impact:** a ClientHello larger than one Initial packet (about 1200 bytes)
+can be split across packets. Current Chrome and Firefox builds do this
+because they offer an `X25519MLKEM768` key share. If the first packet arrives
+alone, the driver parses a truncated message and throws. The bytes it already
+emitted are consumed, so the handshake cannot recover. A ClientHello over
+4096 bytes always fails.
+
+**Suggested fix:** buffer CRYPTO bytes per epoch, and only parse a handshake
+message once its 4-byte header and full body are available.
+
+**cpp-quiche:** `tls::HandshakeReader` reassembles complete messages and
+enforces a per-message size limit before parsing.
+
+## D7. ALPN is not negotiated
+
+**Location:** `lib/src/tls_driver.dart`, `TlsServerDriver.alpn` (documented at
+lines 63-68). It is passed unchanged to `buildHandshakeFlight`.
+
+The server places its configured protocol in EncryptedExtensions whether or
+not the client offered it, and accepts a ClientHello with no ALPN extension.
+
+**Impact:** RFC 7301 section 3.2 requires a `no_application_protocol` alert
+when there is no overlap. RFC 9001 section 8.1 makes ALPN mandatory for QUIC.
+A client that offered only `h3-29` would be told it got `h3`.
+
+**Suggested fix:** select the first server-preferred protocol present in the
+client's list; otherwise fail with TLS alert 120 (QUIC error `0x0178`).
+
+**cpp-quiche:** the server selects from its preference list and fails the
+handshake with `no_application_protocol` when nothing matches.
+
+## D8. 1-RTT keys installed from a placeholder transcript
+
+**Location:** `lib/src/tls_driver.dart`, lines 151-162.
+
+After the ServerHello, the driver derives application secrets with the
+ServerHello transcript standing in for the server-Finished transcript,
+installs them, and runs `processBufferedPackets()`. The correct keys are
+installed later, at lines 215-228.
+
+**Impact:** latent. A client cannot send 1-RTT data before it sees the server
+Finished, and the server does not send 1-RTT data in that window. Any 1-RTT
+packet processed in between would fail to decrypt. The wrong-key window is a
+hazard for future changes.
+
+**Suggested fix:** derive and install application keys only after the server
+Finished is built.
+
+**cpp-quiche:** application secrets are derived once, from the transcript
+through the server Finished.
 
 ## Related plan items
 
