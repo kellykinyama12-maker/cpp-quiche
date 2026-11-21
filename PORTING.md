@@ -60,7 +60,17 @@ Not yet ported in TLS: PSK resumption and 0-RTT (`resumption.dart`,
 ignores tickets), HelloRetryRequest, secp256r1 key exchange, client
 authentication, and built-in chain validation.
 
+## Connection packet skeleton (Q7, partial)
+
+The initial server-side `cq::Connection` slice handles coalesced Initial and
+Handshake packets, packet-number tracking, CRYPTO frame delivery, and
+immediate ACK-only replies. Initial datagrams below 1200 bytes are rejected.
+0-RTT, short-header packets, stream frames, recovery, anti-amplification,
+Retry, migration, and client connections are not implemented yet; unsupported
+packet types or frames return an explicit error.
+
 ## Not yet ported
 
-Connection, recovery, congestion control, streams and flow control, path
-validation, HTTP/3, and QPACK. See doc 24 phases Q5-Q10.
+The rest of the connection state machine, recovery, congestion control,
+streams and flow control, path validation, HTTP/3, and QPACK. See doc 24
+phases Q5-Q10.

@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-2)
+## Status (sprints 1-3)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -22,9 +22,10 @@ RFC 8448 TLS 1.3 traces).
 | Signatures, X25519, transcript hash | `cq/crypto/signature.h`, `cq/crypto/crypto.h` | ECDSA P-256 and RSA-PSS tested (P-384 implemented, untested); self-signed test certificates |
 | TLS 1.3 handshake (sprint 2) | `cq/tls/server.h`, `cq/tls/client.h` | Sans-I/O; full 1-RTT handshake; RFC 8448 section 3 trace passes byte for byte |
 | CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
+| QUIC connection packet skeleton (sprint 3) | `cq/connection.h` | Server-side Initial/Handshake receive, coalesced packet split, CRYPTO delivery, encrypted ACKs |
 
-Next: PSK resumption, 0-RTT and HelloRetryRequest (Q4b), then the connection
-state machine (Q7), streams (Q5), and recovery (Q6).
+Next: PSK resumption, 0-RTT and HelloRetryRequest (Q4b), then Q5 streams and
+Q6 recovery before completing the Q7 connection state machine.
 
 ## Build (Windows, WinLibs MinGW GCC)
 

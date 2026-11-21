@@ -28,6 +28,7 @@ add_subdirectory("${CQ_AWSLC_DIR}" third_party/aws-lc EXCLUDE_FROM_ALL SYSTEM)
 add_library(cq STATIC
   src/core/error.cpp
   src/core/ranges.cpp
+  src/connection.cpp
   src/wire/packet.cpp
   src/wire/frame.cpp
   src/wire/transport_params.cpp
@@ -83,6 +84,7 @@ if(CQ_BUILD_TESTS)
     tests/test_frame.cpp
     tests/test_transport_params.cpp
     tests/test_crypto_rfc.cpp
+    tests/test_connection.cpp
     tests/test_tls_rfc8448.cpp
     tests/test_tls_handshake.cpp
   )
