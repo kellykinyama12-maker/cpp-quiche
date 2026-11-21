@@ -1,0 +1,109 @@
+cmake_minimum_required(VERSION 3.25)
+project(cpp_quiche VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(CQ_BUILD_TESTS "Build unit tests" ON)
+option(CQ_BUILD_FUZZ "Build fuzz targets (libFuzzer with clang, standalone driver otherwise)" ON)
+option(CQ_WERROR "Treat warnings as errors" OFF)
+option(CQ_SANITIZE "Enable ASan+UBSan (gcc/clang, non-Windows)" OFF)
+
+# ---- Crypto provider: AWS-LC (libcrypto only) --------------------------------
+set(CQ_AWSLC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/aws-lc" CACHE PATH "AWS-LC source tree")
+if(NOT EXISTS "${CQ_AWSLC_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR "AWS-LC not found at ${CQ_AWSLC_DIR}. Run tools/fetch-deps.ps1 (or .sh).")
+endif()
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(BUILD_TOOL OFF CACHE BOOL "" FORCE)
+set(BUILD_LIBSSL OFF CACHE BOOL "" FORCE)
+set(DISABLE_GO ON CACHE BOOL "" FORCE)
+set(DISABLE_PERL ON CACHE BOOL "" FORCE)
+set(ENABLE_SOURCE_MODIFICATION OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CQ_AWSLC_DIR}" third_party/aws-lc EXCLUDE_FROM_ALL SYSTEM)
+
+# ---- Library -------------------------------------------------------------------
+add_library(cq STATIC
+  src/core/error.cpp
+  src/core/ranges.cpp
+  src/wire/packet.cpp
+  src/wire/frame.cpp
+  src/wire/transport_params.cpp
+  src/crypto/awslc_provider.cpp
+  src/crypto/packet_protection.cpp
+)
+add_library(cq::cq ALIAS cq)
+target_include_directories(cq PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+# AWS-LC is an implementation detail: only awslc_provider.cpp includes it.
+target_link_libraries(cq PRIVATE crypto)
+
+set(CQ_WARNINGS
+  $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Wimplicit-fallthrough>
+  $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive->)
+if(CQ_WERROR)
+  list(APPEND CQ_WARNINGS $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Werror> $<$<CXX_COMPILER_ID:MSVC>:/WX>)
+endif()
+target_compile_options(cq PRIVATE ${CQ_WARNINGS})
+
+if(CQ_SANITIZE)
+  target_compile_options(cq PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(cq PUBLIC -fsanitize=address,undefined)
+endif()
+
+# MinGW: link the runtime statically so binaries run without the toolchain on PATH.
+function(cq_static_runtime target)
+  if(MINGW)
+    target_link_options(${target} PRIVATE -static)
+  endif()
+endfunction()
+
+# ---- Tests ---------------------------------------------------------------------
+if(CQ_BUILD_TESTS)
+  enable_testing()
+  set(CQ_CATCH2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/catch2" CACHE PATH "Catch2 source tree")
+  if(NOT EXISTS "${CQ_CATCH2_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "Catch2 not found at ${CQ_CATCH2_DIR}. Run tools/fetch-deps.ps1 (or .sh).")
+  endif()
+  add_subdirectory("${CQ_CATCH2_DIR}" third_party/catch2 EXCLUDE_FROM_ALL SYSTEM)
+
+  add_executable(cq_tests
+    tests/test_bytes.cpp
+    tests/test_ranges.cpp
+    tests/test_packet.cpp
+    tests/test_frame.cpp
+    tests/test_transport_params.cpp
+    tests/test_crypto_rfc.cpp
+  )
+  target_include_directories(cq_tests PRIVATE tests)
+  target_link_libraries(cq_tests PRIVATE cq Catch2::Catch2WithMain)
+  target_compile_options(cq_tests PRIVATE ${CQ_WARNINGS})
+  cq_static_runtime(cq_tests)
+
+  list(APPEND CMAKE_MODULE_PATH "${CQ_CATCH2_DIR}/extras")
+  include(Catch)
+  catch_discover_tests(cq_tests)
+endif()
+
+# ---- Fuzzing ---------------------------------------------------------------------
+if(CQ_BUILD_FUZZ)
+  set(CQ_FUZZ_TARGETS fuzz_frame fuzz_packet_header fuzz_transport_params fuzz_unprotect)
+  foreach(t IN LISTS CQ_FUZZ_TARGETS)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32)
+      add_executable(${t} fuzz/${t}.cpp)
+      target_compile_options(${t} PRIVATE -fsanitize=fuzzer)
+      target_link_options(${t} PRIVATE -fsanitize=fuzzer)
+    else()
+      # Standalone driver: replays corpus files and runs a bounded random
+      # mutation loop, so fuzz targets build and smoke-test on every toolchain.
+      add_executable(${t} fuzz/${t}.cpp fuzz/standalone_main.cpp)
+    endif()
+    target_link_libraries(${t} PRIVATE cq)
+    target_compile_options(${t} PRIVATE ${CQ_WARNINGS})
+    cq_static_runtime(${t})
+    if(CQ_BUILD_TESTS AND NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32))
+      add_test(NAME ${t}_smoke COMMAND ${t} --iterations=20000 "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/corpus/${t}")
+    endif()
+  endforeach()
+endif()

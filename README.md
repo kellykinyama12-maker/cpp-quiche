@@ -1,0 +1,80 @@
+# cpp-quiche
+
+A C++23 port of the Dart QUIC stack `dart_quiche`, written as a sans-I/O
+library. The plan is in `../dart-apache/docs/24-cpp-quic-port-plan.md`. This
+library is the QUIC/HTTP/3 core of the C++ dart-apache port described in doc 23.
+
+The Dart sources are the semantic reference and are never modified. The tests
+use the RFC vectors instead (RFC 9000, RFC 9001, and RFC 9369 Appendix A).
+
+## Status (sprint 1)
+
+| Area | Header | Notes |
+|---|---|---|
+| Errors, varints, reader/writer | `cq/error.h`, `cq/bytes.h` | `std::expected` results; no exceptions or allocations on parse paths |
+| Range set, connection IDs, versions | `cq/ranges.h`, `cq/cid.h` | Bounded `RangeSet` with eviction |
+| Packet headers, packet numbers, VN | `cq/wire/packet.h` | QUIC v1 and v2 type mapping |
+| Frames (RFC 9000 and DATAGRAM) | `cq/wire/frame.h` | Zero-copy `std::variant`; packet-type rules from RFC 9000 table 3 |
+| Transport parameters | `cq/wire/transport_params.h` | |
+| Crypto provider | `cq/crypto/crypto.h` | AWS-LC (AES-GCM, ChaCha20-Poly1305, HKDF, AES-ECB/ChaCha20 HP) |
+| Packet protection, Initial keys, key update, Retry | `cq/crypto/packet_protection.h` | RFC 9001 and RFC 9369 Appendix A vectors pass |
+
+Next: TLS 1.3 handshake, connection state machine, recovery, and
+congestion control (Q3 onward in doc 24).
+
+## Build (Windows, WinLibs MinGW GCC)
+
+Requires `gcc`/`g++` 14 or later, CMake 3.25+, Ninja, NASM, and git, all on PATH.
+WinLibs ships NASM and Ninja.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\fetch-deps.ps1
+cmake --preset mingw-release
+cmake --build --preset mingw-release
+ctest --preset mingw-release
+```
+
+Use `mingw-debug` for a debug build. Add `-DCQ_WERROR=ON` to fail on warnings.
+
+## Build (Linux)
+
+```sh
+tools/fetch-deps.sh
+cmake --preset linux-release && cmake --build --preset linux-release && ctest --preset linux-release
+cmake --preset linux-asan    && cmake --build --preset linux-asan    && ctest --preset linux-asan
+cmake --preset linux-fuzz    && cmake --build --preset linux-fuzz
+./build/linux-fuzz/fuzz_frame fuzz/corpus/fuzz_frame
+```
+
+## Fuzzing
+
+`fuzz/fuzz_*.cpp` are libFuzzer targets. With clang on Linux they link
+`-fsanitize=fuzzer`. On other toolchains they link `fuzz/standalone_main.cpp`,
+which replays the corpus and runs a bounded random/mutation loop. On those
+toolchains ctest runs each target as `*_smoke`.
+
+```powershell
+build\mingw-release\fuzz_unprotect.exe --iterations=1000000 --seed=42 fuzz\corpus\fuzz_unprotect
+```
+
+## Regenerating checked-in data
+
+- `tests/vectors/rfc_packet_vectors.inc`:
+  `python tools/extract_rfc_vectors.py rfc9001.txt rfc9369.txt tests/vectors/rfc_packet_vectors.inc`
+  (inputs from https://www.rfc-editor.org/rfc/).
+- `fuzz/corpus/`: `python tools/make_fuzz_corpus.py`.
+
+## Layout
+
+```
+include/cq/        public headers (no third-party includes)
+src/core|wire|crypto/
+tests/             Catch2 tests and RFC vectors
+fuzz/              fuzz targets, standalone driver, seed corpus
+tools/             dependency fetch and generators
+third_party/       fetched: aws-lc v1.73.0, catch2 v3.16.1 (git-ignored)
+```
+
+`PORTING.md` lists every intentional behavior difference from dart_quiche.
+`docs/dart-quiche-defects.md` lists defects found in dart_quiche during the
+port (left unfixed, since the port does not change Dart code).

@@ -1,0 +1,45 @@
+# Porting log: dart_quiche to cpp-quiche
+
+Reference: `dart-quiche` at `a4599c5` (the same tree is vendored in
+`dart-apache/third_party/dart_quiche`). The Dart code is read-only for this
+port.
+
+Each entry records an intentional difference from the Dart behavior. Anything
+not listed here should match Dart semantics. A mismatch that is not listed is
+a bug.
+
+## Wire layer
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| Long header Length | Read later by `Connection.recv` | `parse_header` reads and bounds-checks the Length and sets `pn_offset` | Split coalesced datagrams without copying; reject truncated packets early |
+| Unknown-version CIDs | Any length up to 255 | Up to 20 bytes; longer is `InvalidVersion` | CIDs are stored inline. Version negotiation still works because `write_version_negotiation` takes raw spans |
+| Version Negotiation list | Partial trailing version fails with `BufferTooShort` | Same rejection, reported as `InvalidPacket` | Malformed packet rather than a short read |
+| `RangeSet` | Unbounded | Bounded capacity, evicts the smallest ranges | DoS resistance; matches Rust quiche |
+| CONNECTION_CLOSE (0x1c) in 0-RTT | Rejected | Accepted | RFC 9000 section 12.4, table 3 |
+| Frames in Retry/VN packet types | Initial rules apply (ACK, CRYPTO, 0x1c accepted) | No frames allowed | These packets carry no frames |
+| MAX_STREAMS / STREAMS_BLOCKED | No limit check | Value > 2^60 is `InvalidFrame` | RFC 9000 sections 19.11 and 19.14 |
+| NEW_CONNECTION_ID | No ordering check | `retire_prior_to > seq` is `InvalidFrame` | RFC 9000 section 19.15 |
+| CRYPTO | No bound | `offset + len > 2^62 - 1` is `InvalidFrame` | RFC 9000 section 19.6 |
+| ACK parse | Builds a `RangeSet` | Keeps encoded ranges as a span; `Ack::ranges()` decodes on demand; range count is bounded by the remaining bytes | No allocation on parse; no peer-controlled loop length |
+| Frame payloads | Copied into `Uint8List` | Spans that alias the packet buffer | Zero-copy |
+| Transport param CIDs | Any length | Over 20 bytes is `InvalidTransportParam` | RFC 9000 section 18.2 |
+| `stateless_reset_token` | 16 bytes or more; extra bytes ignored | Exactly 16 bytes | RFC 9000 section 18.2 |
+| Integer transport params | Trailing bytes ignored | Trailing bytes are `InvalidTransportParam` | Strict TLV |
+| `disable_active_migration` | Any value accepted | Must be empty | RFC 9000 section 18.2 |
+| Unknown transport params | Optionally stored (`trackUnknownCapacity`) | Ignored (duplicates still rejected) | Not yet needed; add when an API consumer exists |
+
+## Crypto
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| Primitives | Dart `pointycastle` and `crypto` packages | AWS-LC through `cq/crypto/crypto.h` | Vetted, constant-time, assembly-accelerated |
+| Secrets | GC-managed lists | `Secret`/`KeyMaterial` are zeroized on destruction | Key hygiene |
+| Retry tag compare | Constant-time XOR loop | `CRYPTO_memcmp` | Same property, provider primitive |
+| ServerHello random | Built from `DateTime.now()` (defect) | Must use `crypto::random_bytes` (Q3) | Security fix; the Dart defect is reported, not changed here |
+
+## Not yet ported
+
+TLS handshake, crypto stream assembly, connection, recovery, congestion
+control, streams and flow control, path validation, HTTP/3, and QPACK. See doc
+24 phases Q3-Q10.

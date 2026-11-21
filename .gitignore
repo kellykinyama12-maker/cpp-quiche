@@ -1,0 +1,5 @@
+/build/
+/third_party/aws-lc/
+/third_party/catch2/
+/compile_commands.json
+/.cache/

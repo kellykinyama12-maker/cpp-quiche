@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Writes seed corpora for the fuzz targets from the RFC vectors.
+
+Usage: python tools/make_fuzz_corpus.py
+Each fuzz target reads a one-byte selector before its input (see fuzz/*.cpp).
+"""
+import pathlib
+import re
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+INC = ROOT / "tests" / "vectors" / "rfc_packet_vectors.inc"
+
+
+def vectors():
+    text = INC.read_text(encoding="utf-8")
+    out = {}
+    for m in re.finditer(r"std::string_view (\w+) =((?:\s*\"[0-9a-f]*\")+);", text):
+        out[m.group(1)] = bytes.fromhex("".join(re.findall(r"\"([0-9a-f]*)\"", m.group(2))))
+    return out
+
+
+def write(target, name, data):
+    d = ROOT / "fuzz" / "corpus" / target
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_bytes(data)
+
+
+def main():
+    v = vectors()
+    for ver in ("v1", "v2"):
+        write("fuzz_unprotect", f"{ver}_client_initial", v[f"{ver}_client_protected"])
+        write("fuzz_unprotect", f"{ver}_server_initial", v[f"{ver}_server_protected"])
+        write("fuzz_unprotect", f"{ver}_coalesced", v[f"{ver}_server_protected"] + v[f"{ver}_server_protected"])
+        for name in ("client_protected", "server_protected", "retry"):
+            write("fuzz_packet_header", f"{ver}_{name}", b"\x00" + v[f"{ver}_{name}"])
+        write("fuzz_frame", f"{ver}_client_crypto", b"\x00" + v[f"{ver}_client_crypto_frame"])
+        write("fuzz_frame", f"{ver}_server_payload", b"\x00" + v[f"{ver}_server_payload"])
+    write("fuzz_packet_header", "short", b"\x08" + bytes.fromhex("41a1a2a3a4a5a6a7a8000102030405060708090a0b0c0d0e0f"))
+    write("fuzz_packet_header", "vn", b"\x00" + bytes.fromhex("8000000000040102030404a1a2a3a4000000016b3343cf"))
+    write("fuzz_frame", "mixed_1rtt", b"\x03" + bytes.fromhex(
+        "01" "0305000102010203" "0f040040020102" "314001aa" "1c0a080000" "1d0100" "1e"
+        "18020110a1a2a3a4a5a6a7a8a9aab0b1b2b3b4b5" "000102030405060708090a0b0c0d0e0f"
+        "1a0102030405060708" "1b0102030405060708" "120a" "1305" "1601" "1702"))
+    # Client transport params (selector bit 0 = 1: local endpoint is the server).
+    write("fuzz_transport_params", "client", b"\x01" + bytes.fromhex(
+        "0408ffffffffffffffff" "05048000ffff" "07048000ffff" "0801100104800075300901100f088394c8f03e515708"
+        "06048000ffff"))
+    write("fuzz_transport_params", "server", b"\x00" + bytes.fromhex(
+        "0008010203040506070802100000000000000000000000000000000001048000753003024580"
+        "0e0104" "0f04a1a2a3a4" "1002b1b2" "20027fff"))
+
+
+if __name__ == "__main__":
+    main()
