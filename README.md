@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-9)
+## Status (sprints 1-10)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -25,10 +25,10 @@ RFC 8448 TLS 1.3 traces).
 | QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
-| UDP server and interop (sprint 8) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic, including 30% packet loss |
+| UDP server and interop (sprints 8, 10) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic and Microsoft Edge, including 30% packet loss |
 | HTTP/3 and QPACK (sprint 9) | `cq/h3/connection.h`, `cq/h3/qpack.h` | Sans-I/O HTTP/3 server: control stream and SETTINGS, request streams with back-pressured bodies, RFC 9114/9204 errors; static-table QPACK with Huffman |
 
-Next: Chrome/curl/quiche interop over h3, the QPACK dynamic table, GOAWAY
+Next: curl/quiche interop and h3spec, the QPACK dynamic table, GOAWAY
 and graceful shutdown, then plugging `cq::h3` into the C++ dart-apache server
 (doc 23).
 
@@ -51,6 +51,24 @@ build\interop-venv\Scripts\python.exe tools\interop_aioquic.py --server build\mi
 Configure with `-DCQ_INTEROP_PYTHON=<that python>` to run it as the
 `interop_aioquic` ctest entry. `cq_server --dump DIR` writes each datagram
 that `recv` rejects to DIR.
+
+`tools/interop_edge.py` (standard library only) runs headless Microsoft
+Edge, Chromium's QUIC stack, against `cq_server`. It pins the server's fresh
+certificate (`cq_server --cert-out FILE` plus
+`--ignore-certificate-errors-spki-list`) and forces QUIC with
+`--origin-to-force-quic-on`, so nothing can fall back to TCP. A page served
+by `cq_server` fetches a small file, 1 MB, 20 files in parallel and a 100 kB
+POST, checks the content and that every resource used `h3`. Edge's net-log
+for the localhost sessions is then checked for errors. With `--loss`, the
+page also runs through a dropping proxy.
+
+```powershell
+build\interop-venv\Scripts\python.exe tools\interop_edge.py --server build\mingw-release\cq_server.exe --loss 0.1
+```
+
+Configure with `-DCQ_INTEROP_EDGE=<path to msedge.exe>` to run it as the
+`interop_edge` ctest entry (it uses `CQ_INTEROP_PYTHON` if set, otherwise
+any Python 3).
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -106,7 +124,7 @@ Set `CQ_FUZZ_DUMP=path` to have the standalone driver write each input to
 ```
 include/cq/        public headers (no third-party includes)
 src/core|wire|crypto|tls|stream|recovery|h3/
-apps/              cq_server (UDP hq-interop server)
+apps/              cq_server (UDP HTTP/3 and hq-interop server)
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus
 tools/             dependency fetch and generators

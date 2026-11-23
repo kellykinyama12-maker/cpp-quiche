@@ -182,8 +182,10 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
       }
       // RFC 9001 section 5.7: a server must not process 1-RTT packets before
       // the handshake completes (the client Finished may have been lost).
-      // They are dropped; the client retransmits.
-      if (tls_ && !handshake_confirmed_) {
+      // They are dropped; the client retransmits. A Handshake packet earlier
+      // in this datagram may carry the Finished, so then the check waits
+      // until that packet has been processed (RFC 9000 section 12.2).
+      if (tls_ && !handshake_confirmed_ && !saw_handshake) {
         if (process_end == 0) return datagram.size();
         ignore_rest = true;
         break;
@@ -234,6 +236,7 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
     MutBytes remaining(datagram.data() + offset, process_end - offset);
     CQ_TRY(auto header, wire::parse_header(Bytes(remaining.data(), remaining.size()), local_scid_.size()));
     if (header.type == wire::PacketType::Short) {
+      if (tls_ && !handshake_confirmed_) break;
       CQ_CHECK(process_application_packet(remaining, std::move(header), now));
       offset = process_end;
       break;

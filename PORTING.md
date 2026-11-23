@@ -86,7 +86,7 @@ packets, then 1-RTT packets with streams and flow control.
 | Key discard | Initial at handshake completion, Handshake never, recovery not told (D19) | Initial on the first Handshake packet, Handshake on confirmation, both through `Recovery::discard_space` | RFC 9001 section 4.9 |
 | Client Initial DCID | Original DCID | Original DCID or the server's SCID (the client switches after the server's first Initial) | RFC 9000 section 7.2 |
 | Trailing data in a datagram | Each remainder is tried as a packet; decrypt failures skipped | After the first valid packet, data with a fixed bit of 0, an unparsable header or another CID is ignored (aioquic pads Initial datagrams with zeros after the packet) | RFC 9000 sections 12.2 and 17.2 |
-| 1-RTT before the client Finished | Processed (D20) | Dropped until the handshake completes; the client retransmits | RFC 9001 section 5.7 |
+| 1-RTT before the client Finished | Processed (D20) | Dropped until the handshake completes; the client retransmits. A 1-RTT packet coalesced after the Handshake packet carrying the Finished is processed, since packets in a datagram are handled in order (Chromium sends its first request that way) | RFC 9001 section 5.7, RFC 9000 section 12.2 |
 | Fatal errors | Exceptions; `close()` queues one CONNECTION_CLOSE at the highest keyed epoch, then drains | Frame, TLS and transport-parameter errors queue CONNECTION_CLOSE at the highest level the peer can read (TLS alerts as `0x100 + alert`); after it is sent `recv` returns `Done` | RFC 9000 section 10.2 |
 
 Initial datagrams below 1200 bytes are rejected. `Connection::server()` (no

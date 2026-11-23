@@ -126,6 +126,20 @@ if(CQ_BUILD_TESTS)
              COMMAND "${CQ_INTEROP_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/interop_aioquic.py"
                      --server $<TARGET_FILE:cq_server> --loss 0.1)
   endif()
+  # HTTP/3 interop against Microsoft Edge (Chromium's QUIC stack): set
+  # CQ_INTEROP_EDGE to msedge.exe. The script needs only the standard library.
+  set(CQ_INTEROP_EDGE "" CACHE FILEPATH "Microsoft Edge executable for the HTTP/3 browser interop test")
+  if(CQ_INTEROP_EDGE)
+    if(CQ_INTEROP_PYTHON)
+      set(_cq_edge_python "${CQ_INTEROP_PYTHON}")
+    else()
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      set(_cq_edge_python "${Python3_EXECUTABLE}")
+    endif()
+    add_test(NAME interop_edge
+             COMMAND "${_cq_edge_python}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/interop_edge.py"
+                     --server $<TARGET_FILE:cq_server> --edge "${CQ_INTEROP_EDGE}" --loss 0.1)
+  endif()
 endif()
 
 # ---- Fuzzing ---------------------------------------------------------------------
