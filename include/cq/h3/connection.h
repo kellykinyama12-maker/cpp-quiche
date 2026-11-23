@@ -150,6 +150,7 @@ class ServerConnection {
   Status process_uni(uint64_t id);
   Status on_control_frame(UniStream& s);
   Status on_encoder_stream(UniStream& s);
+  Status on_decoder_stream(UniStream& s);
   Status on_settings(Bytes payload);
   Status validate_request(const std::vector<Header>& headers, bool trailers) const;
   void abort_request(uint64_t id, RequestStream& s, uint64_t h3_code);
@@ -167,6 +168,8 @@ class ServerConnection {
   std::deque<Event> events_;
   std::optional<std::map<uint64_t, uint64_t>> peer_settings_;
   std::optional<uint64_t> control_id_, encoder_id_, decoder_id_;
+  std::optional<uint64_t> max_push_id_;  // the client's MAX_PUSH_ID
+  std::optional<uint64_t> peer_goaway_;  // the client's last GOAWAY push ID
   std::optional<uint64_t> close_code_;
   bool control_opened_ = false;
   bool reading_body_ = false;

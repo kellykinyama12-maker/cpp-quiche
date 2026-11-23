@@ -88,6 +88,8 @@ packets, then 1-RTT packets with streams and flow control.
 | Trailing data in a datagram | Each remainder is tried as a packet; decrypt failures skipped | After the first valid packet, data with a fixed bit of 0, an unparsable header or another CID is ignored (aioquic pads Initial datagrams with zeros after the packet) | RFC 9000 sections 12.2 and 17.2 |
 | 1-RTT before the client Finished | Processed (D20) | Dropped until the handshake completes; the client retransmits. A 1-RTT packet coalesced after the Handshake packet carrying the Finished is processed, since packets in a datagram are handled in order (Chromium sends its first request that way) | RFC 9001 section 5.7, RFC 9000 section 12.2 |
 | Fatal errors | Exceptions; `close()` queues one CONNECTION_CLOSE at the highest keyed epoch, then drains | Frame, TLS and transport-parameter errors queue CONNECTION_CLOSE at the highest level the peer can read (TLS alerts as `0x100 + alert`); after it is sent `recv` returns `Done` | RFC 9000 section 10.2 |
+| Packet checks after decryption | None (D24) | Nonzero reserved bits, a packet with no frames, an ACK of an unsent packet and any RETIRE_CONNECTION_ID (only sequence 0 is issued) are PROTOCOL_VIOLATION | RFC 9000 sections 12.4, 13.1, 17.2, 17.3.1, 19.16 |
+| 1-RTT CRYPTO data | Scanned for NewSessionTicket; other messages skipped (D25) | Handed to TLS; the server rejects every post-handshake message with unexpected_message | RFC 9001 section 6 |
 
 Initial datagrams below 1200 bytes are rejected. `Connection::server()` (no
 TLS) leaves key lifetimes and address validation to the caller, for tests.
@@ -136,12 +138,14 @@ closing-state retransmission and client connections.
 | Huffman decoding | 5,000-line generated nibble state machine | Code table from the same source (`tools/gen_h3_tables.py`), decoded per code length | Small table; checked against RFC 7541 Appendix C |
 | Prefix integers | Unbounded continuation loop | At most 62 bits | Malformed input cannot shift past 64 bits |
 | Stream and frame rules | Not enforced (D21) | RFC 9114 and RFC 9204 connection errors | Protocol correctness |
-| Request validation | None (D22) | Pseudo-header, case and connection-specific rules; H3_MESSAGE_ERROR / H3_REQUEST_INCOMPLETE stream errors | RFC 9114 sections 4.1.2-4.3 |
+| Request validation | None (D22) | Pseudo-header, case and connection-specific rules; http and https need a non-empty `:authority` or `Host`; H3_MESSAGE_ERROR / H3_REQUEST_INCOMPLETE stream errors | RFC 9114 sections 4.1.2-4.3 |
 | Stream reading | Eager, 128 KiB per stream per poll (D23) | Frame headers and HEADERS only; bodies through `recv_body` | Flow control stays meaningful |
 | Header size limit | 1 MiB, not advertised | `SETTINGS_MAX_FIELD_SECTION_SIZE` (64 KiB default), advertised; larger HEADERS reset with H3_EXCESSIVE_LOAD | RFC 9114 section 4.2.2 |
 | Response body | Each `sendData` frames and buffers the whole chunk | `send_body` accepts what stream credit allows, as one DATA frame | Back-pressure (doc 23) |
 | Unknown uni stream types | Buffered | STOP_SENDING with H3_STREAM_CREATION_ERROR, data discarded | RFC 9114 section 6.2 |
-| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, PRIORITY_UPDATE, extended CONNECT, HTTP datagrams, WebTransport | Surfaced as events; extended CONNECT, datagrams and WebTransport supported | Control frames parsed and ignored; the rest not yet | Q9 and later |
+| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH from a client | Surfaced as events, unvalidated (D26) | Exactly one varint (else H3_FRAME_ERROR); MAX_PUSH_ID may not decrease, GOAWAY may not increase, CANCEL_PUSH must be within MAX_PUSH_ID (else H3_ID_ERROR); no push is sent | RFC 9114 sections 5.2, 7.1, 7.2.3, 7.2.7 |
+| QPACK decoder stream | Parsed and dropped (D26) | Only Stream Cancellation is valid without a dynamic table; anything else is QPACK_DECODER_STREAM_ERROR | RFC 9204 section 4.4 |
+| PRIORITY_UPDATE, extended CONNECT, HTTP datagrams, WebTransport | Surfaced as events; extended CONNECT, datagrams and WebTransport supported | PRIORITY_UPDATE ignored; the rest not yet | Q9 and later |
 
 ## Not yet ported
 

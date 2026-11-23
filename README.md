@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-10)
+## Status (sprints 1-11)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -25,10 +25,10 @@ RFC 8448 TLS 1.3 traces).
 | QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
-| UDP server and interop (sprints 8, 10) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic and Microsoft Edge, including 30% packet loss |
+| UDP server and interop (sprints 8, 10, 11) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic and Microsoft Edge, including 30% packet loss; passes all 85 h3spec conformance cases |
 | HTTP/3 and QPACK (sprint 9) | `cq/h3/connection.h`, `cq/h3/qpack.h` | Sans-I/O HTTP/3 server: control stream and SETTINGS, request streams with back-pressured bodies, RFC 9114/9204 errors; static-table QPACK with Huffman |
 
-Next: curl/quiche interop and h3spec, the QPACK dynamic table, GOAWAY
+Next: curl/quiche interop, the QPACK dynamic table, GOAWAY
 and graceful shutdown, then plugging `cq::h3` into the C++ dart-apache server
 (doc 23).
 
@@ -69,6 +69,21 @@ build\interop-venv\Scripts\python.exe tools\interop_edge.py --server build\mingw
 Configure with `-DCQ_INTEROP_EDGE=<path to msedge.exe>` to run it as the
 `interop_edge` ctest entry (it uses `CQ_INTEROP_PYTHON` if set, otherwise
 any Python 3).
+
+`tools/interop_h3spec.py` runs [h3spec](https://github.com/kazu-yamamoto/h3spec)
+v0.1.15, 85 HTTP/3, QPACK, QUIC and TLS conformance cases that each send one
+protocol violation and expect the RFC error code. h3spec ships Linux and
+macOS binaries only, so on Windows the script runs it in WSL (it downloads
+the binary there on first use) against `cq_server` on the host. The 0-RTT
+case is skipped. All 85 cases pass.
+
+```powershell
+build\interop-venv\Scripts\python.exe tools\interop_h3spec.py --server build\mingw-release\cq_server.exe --wsl-distro Ubuntu-24.04
+```
+
+Configure with `"-DCQ_INTEROP_H3SPEC_WSL=Ubuntu-24.04"` (or
+`-DCQ_INTEROP_H3SPEC=<h3spec binary>` outside Windows) for the
+`interop_h3spec` ctest entry.
 
 ## Build (Windows, WinLibs MinGW GCC)
 

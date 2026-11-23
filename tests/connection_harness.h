@@ -87,21 +87,26 @@ struct Peer {
   uint64_t largest_rx = 0;
   Instant now{};
 
-  Result<size_t> deliver(const std::vector<uint8_t>& plaintext) {
+  // `first_byte_bits` is ORed into the unprotected first byte (reserved bits);
+  // `pn_len` and `min_payload` allow an empty payload (4-byte packet numbers
+  // leave enough for the header-protection sample).
+  Result<size_t> deliver(const std::vector<uint8_t>& plaintext, uint8_t first_byte_bits = 0, size_t pn_len = 2,
+                         size_t min_payload = 2) {
     Header header;
     header.type = PacketType::Short;
     header.dcid = *ConnectionId::from(kScid);
-    header.pkt_num_len = 2;
+    header.pkt_num_len = static_cast<uint8_t>(pn_len);
     const uint64_t pn = next_pn++;
     std::vector<uint8_t> pkt(plaintext.size() + 64, 0);
     Writer w(pkt);
     REQUIRE(write_header(w, header));
-    REQUIRE(encode_pkt_num(w, pn, 2));
+    pkt[0] |= first_byte_bits;
+    REQUIRE(encode_pkt_num(w, pn, pn_len));
     const size_t header_len = w.offset();
     REQUIRE(w.bytes(plaintext));
-    const size_t payload_len = std::max<size_t>(plaintext.size(), 2);
+    const size_t payload_len = std::max(plaintext.size(), min_payload);
     REQUIRE(w.zeros(payload_len - plaintext.size()));
-    auto len = protect_packet(pkt, header_len, 2, pn, payload_len, seal.packet, seal.hp);
+    auto len = protect_packet(pkt, header_len, pn_len, pn, payload_len, seal.packet, seal.hp);
     REQUIRE(len);
     pkt.resize(*len);
     return conn.recv(pkt, now);

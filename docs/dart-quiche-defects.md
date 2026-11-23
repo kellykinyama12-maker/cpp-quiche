@@ -33,6 +33,9 @@ Intentional behavior differences that are not defects are listed in
 | D21 | Medium | HTTP/3 | Stream and frame rules of RFC 9114 are not enforced |
 | D22 | Medium | HTTP/3 | Request headers are not validated (pseudo-headers, case, connection-specific fields) |
 | D23 | Medium | HTTP/3 | Stream data is read eagerly, so flow control no longer limits buffered bodies |
+| D24 | Low | Connection | Reserved header bits, empty packets, ACKs of unsent packets and RETIRE_CONNECTION_ID are not checked |
+| D25 | Medium | TLS driver | A TLS KeyUpdate (or any post-handshake message) in 1-RTT is skipped instead of failing the connection |
+| D26 | Low | HTTP/3 | Push-ID frames and QPACK decoder-stream instructions are not validated |
 
 ## D1. ServerHello random comes from the clock
 
@@ -532,8 +535,10 @@ follow RFC 9114 and RFC 9204" test.
 **Impact:** RFC 9114 section 4.1.2 says malformed requests MUST be treated as
 a stream error (H3_MESSAGE_ERROR). Dart forwards requests with upper-case
 field names, pseudo-headers after regular fields or in trailers, duplicate
-or unknown pseudo-headers, missing `:method`/`:scheme`/`:path`, and
-connection-specific fields (`connection`, `transfer-encoding`, ...). A
+or unknown pseudo-headers, missing `:method`/`:scheme`/`:path`, http and
+https requests with neither `:authority` nor `Host` (or with them empty,
+section 4.3.1), and connection-specific fields (`connection`,
+`transfer-encoding`, ...). A
 server or proxy built on it (dart-apache) then has to get these right
 itself; mismatches between layers are the usual source of request
 smuggling.
@@ -568,6 +573,86 @@ the QUIC receive buffer and flow control applies.
 payloads itself (bounded by the advertised field-section size);
 `recv_body` reads DATA payloads straight from the QUIC stream. Only
 readable streams are visited.
+
+## D24. Packet and frame checks missing
+
+Found by running [h3spec](https://github.com/kazu-yamamoto/h3spec) against
+cpp-quiche, which had the same gaps; Dart was then checked by reading the
+code.
+
+**Location:** `lib/src/packet.dart` `decryptHdr` (lines 585-611) and
+`lib/src/connection.dart` packet processing (lines 695-830) and frame
+handling (line 923).
+
+- The reserved bits (0x0c in long headers, 0x18 in short headers) are never
+  checked after header protection is removed. RFC 9000 sections 17.2 and
+  17.3.1 make nonzero values a PROTOCOL_VIOLATION.
+- A packet whose payload holds no frames is accepted; section 12.4 makes it a
+  PROTOCOL_VIOLATION.
+- `_onAckFrame` (line 2416) does not check that acknowledged packet numbers
+  were sent (section 13.1). With qlog enabled it also expands every
+  acknowledged range into a list, so one ACK frame claiming a range of
+  2^62 packets makes the loop effectively unbounded.
+- RETIRE_CONNECTION_ID removes the sequence number from the local pool
+  without checking that it was issued or that it is not the CID the packet
+  was sent to (section 19.16: PROTOCOL_VIOLATION).
+
+**Impact:** low for the first three, since the packets are authenticated;
+they are conformance failures that h3spec reports. The qlog expansion is a
+denial of service when qlog is on.
+
+**Suggested fix:** check the reserved bits and the frame count after
+decryption, validate ACK ranges against the sent packet numbers, and
+validate RETIRE_CONNECTION_ID against the issued sequence numbers.
+
+**cpp-quiche:** all four are PROTOCOL_VIOLATION; covered by the "rejects
+reserved bits, empty packets, unsent ACKs and RETIRE_CONNECTION_ID" test.
+
+## D25. TLS KeyUpdate in 1-RTT is skipped
+
+**Location:** `lib/src/tls_driver.dart` lines 776-800: after the handshake,
+application-level CRYPTO data is scanned for NewSessionTicket, and every
+other handshake message type is skipped, as the comment says, "so a future
+KeyUpdate (0x18) ... wouldn't break us".
+
+**Impact:** RFC 9001 section 6 forbids the TLS KeyUpdate message in QUIC and
+requires a connection error of type 0x010a (unexpected_message). A server
+also has no reason to accept any post-handshake message from a client.
+Skipping them hides peer bugs and keeps unexpected state alive.
+
+**Suggested fix:** on a server, fail the connection with unexpected_message
+for any 1-RTT CRYPTO data; on a client, accept only NewSessionTicket.
+
+**cpp-quiche:** `TlsServer` already rejected post-handshake messages, but
+1-RTT CRYPTO data was queued and never handed to TLS, so nothing happened.
+1-RTT packets now drive TLS as long-header packets do; covered by the
+"unexpected_message on a TLS KeyUpdate in 1-RTT" test.
+
+## D26. Push-ID frames and decoder-stream instructions not validated
+
+**Location:** `lib/src/h3_frame.dart` lines 64-77 and
+`lib/src/h3_connection.dart` lines 907-912; `lib/src/qpack.dart`
+`decoderStream` (lines 116-135).
+
+- CANCEL_PUSH, GOAWAY and MAX_PUSH_ID read one varint and ignore any bytes
+  after it (RFC 9114 section 7.1: H3_FRAME_ERROR).
+- A MAX_PUSH_ID lower than the previous one, a GOAWAY higher than the
+  previous one, and a CANCEL_PUSH for a push ID the client never allowed
+  are delivered as events (sections 7.2.7, 5.2 and 7.2.3: H3_ID_ERROR).
+- Decoder-stream instructions are parsed and dropped, so an Insert Count
+  Increment of 0, or one beyond what the encoder inserted, is accepted (RFC
+  9204 section 4.4.3: QPACK_DECODER_STREAM_ERROR).
+
+**Impact:** low; these are conformance failures (h3spec checks each one).
+
+**Suggested fix:** check the payload length and the ID ordering on the
+control stream, and validate decoder-stream instructions against the
+encoder's state.
+
+**cpp-quiche:** `on_control_frame` and `on_decoder_stream` raise those
+errors. With no dynamic table, only Stream Cancellation is valid on the
+decoder stream. Covered by the "connection errors follow RFC 9114 and RFC
+9204" test.
 
 ## Related plan items
 

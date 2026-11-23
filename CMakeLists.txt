@@ -140,6 +140,26 @@ if(CQ_BUILD_TESTS)
              COMMAND "${_cq_edge_python}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/interop_edge.py"
                      --server $<TARGET_FILE:cq_server> --edge "${CQ_INTEROP_EDGE}" --loss 0.1)
   endif()
+  # h3spec conformance checks: on Windows through WSL (CQ_INTEROP_H3SPEC_WSL
+  # names the distribution), elsewhere with CQ_INTEROP_H3SPEC as the binary.
+  set(CQ_INTEROP_H3SPEC_WSL "" CACHE STRING "WSL distribution that runs h3spec against cq_server")
+  set(CQ_INTEROP_H3SPEC "" CACHE FILEPATH "Local h3spec binary")
+  if(CQ_INTEROP_H3SPEC_WSL OR CQ_INTEROP_H3SPEC)
+    if(CQ_INTEROP_PYTHON)
+      set(_cq_h3spec_python "${CQ_INTEROP_PYTHON}")
+    else()
+      find_package(Python3 REQUIRED COMPONENTS Interpreter)
+      set(_cq_h3spec_python "${Python3_EXECUTABLE}")
+    endif()
+    if(CQ_INTEROP_H3SPEC)
+      set(_cq_h3spec_args --h3spec "${CQ_INTEROP_H3SPEC}")
+    else()
+      set(_cq_h3spec_args --wsl-distro "${CQ_INTEROP_H3SPEC_WSL}")
+    endif()
+    add_test(NAME interop_h3spec
+             COMMAND "${_cq_h3spec_python}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/interop_h3spec.py"
+                     --server $<TARGET_FILE:cq_server> ${_cq_h3spec_args})
+  endif()
 endif()
 
 # ---- Fuzzing ---------------------------------------------------------------------

@@ -238,6 +238,8 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
     if (header.type == wire::PacketType::Short) {
       if (tls_ && !handshake_confirmed_) break;
       CQ_CHECK(process_application_packet(remaining, std::move(header), now));
+      // 1-RTT CRYPTO data (a post-handshake message) goes to TLS too.
+      CQ_CHECK(drive_tls(now));
       offset = process_end;
       break;
     }
@@ -276,6 +278,10 @@ Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNu
   // The client's CID is known once an Initial authenticates, so a
   // CONNECTION_CLOSE for a bad frame in it can be addressed.
   if (level == EncryptionLevel::Initial && !peer_scid_) peer_scid_ = header.scid;
+  // RFC 9000 section 17.2: nonzero reserved bits, checked after removing
+  // protection, are a PROTOCOL_VIOLATION; so is a packet with no frames
+  // (section 12.4).
+  if ((packet[0] & 0x0c) != 0 || plaintext.empty()) return fail_connection(Error::InvalidPacket);
   // Past authentication, any error is the peer's protocol error.
   if (auto s = apply_long_frames(Bytes(plaintext.data(), plaintext.size()), header, space, level, now); !s)
     return fail_connection(s.error());
@@ -296,8 +302,10 @@ Status Connection::apply_long_frames(Bytes plaintext, const wire::Header& header
     ack_eliciting = ack_eliciting || wire::is_ack_eliciting(frame);
 
     if (const auto* ack = std::get_if<wire::Ack>(&frame)) {
+      // An ACK for a packet never sent is a PROTOCOL_VIOLATION (RFC 9000
+      // section 13.1).
       if (space.next_send_packet_number == 0 || ack->largest >= space.next_send_packet_number)
-        return fail(Error::InvalidFrame);
+        return fail(Error::InvalidPacket);
       if (!largest_acked || ack->largest > *largest_acked) largest_acked = ack->largest;
     } else if (const auto* crypto = std::get_if<wire::Crypto>(&frame)) {
       if (!duplicate && crypto->data.size() > kMaxPendingCrypto - pending_crypto_bytes_ - crypto_bytes)
@@ -355,6 +363,8 @@ Status Connection::process_application_packet(MutBytes packet, wire::Header head
   if (header.key_phase) return fail(Error::InvalidState);
   CQ_TRY(auto plaintext, crypto::open_payload(packet, header, app_recv_keys_->packet));
   if (space.received_packets.contains(header.pkt_num)) return {};
+  // RFC 9000 sections 17.3.1 and 12.4.
+  if ((packet[0] & 0x18) != 0 || plaintext.empty()) return fail_connection(Error::InvalidPacket);
 
   // 1-RTT frames are applied as they are parsed: any error is a connection
   // error, after which the connection is closed.
@@ -563,16 +573,20 @@ Status Connection::on_frame(const wire::Frame& frame, Instant now) {
   } else if (std::holds_alternative<wire::Datagram>(frame)) {
     // RFC 9221 section 3: not advertised, so a protocol violation.
     return fail(local_tp_.max_datagram_frame_size ? Error::InvalidState : Error::InvalidPacket);
+  } else if (std::holds_alternative<wire::RetireConnectionId>(frame)) {
+    // Only the handshake CID (sequence 0) is issued, and a packet cannot
+    // retire the CID it was sent to (RFC 9000 section 19.16).
+    return fail(Error::InvalidPacket);
   }
-  // PADDING, PING, PATH_RESPONSE, the *_BLOCKED frames, and NEW/RETIRE
-  // CONNECTION_ID (only the handshake CID is used) need no action.
+  // PADDING, PING, PATH_RESPONSE, the *_BLOCKED frames and NEW_CONNECTION_ID
+  // (only the handshake CID is used) need no action.
   return {};
 }
 
 Status Connection::on_application_ack(const wire::Ack& ack, Instant now) {
   PacketNumberSpace& space = application_space_;
   if (space.next_send_packet_number == 0 || ack.largest >= space.next_send_packet_number)
-    return fail(Error::InvalidFrame);
+    return fail(Error::InvalidPacket);
   if (!space.has_largest_acked || ack.largest > space.largest_acked) {
     space.largest_acked = ack.largest;
     space.has_largest_acked = true;

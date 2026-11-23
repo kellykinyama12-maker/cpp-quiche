@@ -130,7 +130,9 @@ class Server {
     params_.initial_max_stream_data_bidi_remote = 1 << 20;
     params_.initial_max_stream_data_uni = 1 << 20;
     params_.initial_max_streams_bidi = 100;
-    params_.initial_max_streams_uni = 3;
+    // HTTP/3 needs three (control, QPACK encoder and decoder); more lets a
+    // client open extension streams, which are read and discarded.
+    params_.initial_max_streams_uni = 16;
     params_.max_idle_timeout = 30000;
   }
 

@@ -269,6 +269,10 @@ TEST_CASE("HTTP/3 rejects malformed requests with H3_MESSAGE_ERROR", "[h3]") {
        h3::code::kMessageError},
       {headers_frame({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {":status", "200"}}), true,
        h3::code::kMessageError},
+      // https needs :authority or Host, and neither may be empty (RFC 9114 section 4.3.1).
+      {headers_frame({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}}), true, h3::code::kMessageError},
+      {headers_frame({{":method", "GET"}, {":scheme", "https"}, {":authority", ""}, {":path", "/"}}), true,
+       h3::code::kMessageError},
   };
   for (const Case& c : cases) {
     H3Peer t;
@@ -355,6 +359,49 @@ TEST_CASE("HTTP/3 connection errors follow RFC 9114 and RFC 9204", "[h3]") {
     frame.pop_back();
     t.expect_close(0, frame, h3::code::kFrameError, true);
   }
+  SECTION("MAX_PUSH_ID with octets after the push ID") {
+    H3Peer t;
+    t.expect_close(2, cat({client_control(), h3_frame(h3::frame::kMaxPushId, {0x05, 0x00})}),
+                   h3::code::kFrameError);
+  }
+  SECTION("MAX_PUSH_ID goes down") {
+    H3Peer t;
+    t.expect_close(2,
+                   cat({client_control(), h3_frame(h3::frame::kMaxPushId, vi({5})),
+                        h3_frame(h3::frame::kMaxPushId, vi({3}))}),
+                   h3::code::kIdError);
+  }
+  SECTION("CANCEL_PUSH beyond MAX_PUSH_ID") {
+    H3Peer t;
+    t.expect_close(2, cat({client_control(), h3_frame(h3::frame::kCancelPush, vi({0}))}), h3::code::kIdError);
+  }
+  SECTION("GOAWAY goes up") {
+    H3Peer t;
+    t.expect_close(2,
+                   cat({client_control(), h3_frame(h3::frame::kGoaway, vi({0})),
+                        h3_frame(h3::frame::kGoaway, vi({4}))}),
+                   h3::code::kIdError);
+  }
+  SECTION("QPACK decoder stream Insert Count Increment") {
+    H3Peer t;
+    // Stream Cancellation is fine; nothing was inserted, so no increment is.
+    REQUIRE(t.send(10, cat({vi({0x03}), {0x40}})));
+    REQUIRE(t.h3.process());
+    t.expect_close(10, {0x00}, h3::code::kQpackDecoderStreamError);
+  }
+}
+
+TEST_CASE("HTTP/3 accepts valid push ID frames and a Host header", "[h3]") {
+  H3Peer t;
+  REQUIRE(t.send(2, cat({client_control(), h3_frame(h3::frame::kMaxPushId, vi({3})),
+                         h3_frame(h3::frame::kMaxPushId, vi({3})), h3_frame(h3::frame::kCancelPush, vi({3})),
+                         h3_frame(h3::frame::kGoaway, vi({8})), h3_frame(h3::frame::kGoaway, vi({4}))})));
+  REQUIRE(t.send(0, headers_frame({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", "x"}}), true));
+  REQUIRE(t.h3.process());
+  const auto events = t.events();
+  REQUIRE_FALSE(events.empty());
+  CHECK(events[0].type == Event::Type::Headers);
+  CHECK_FALSE(t.h3.close_code());
 }
 
 TEST_CASE("HTTP/3 ignores unknown stream types, frames and settings", "[h3]") {

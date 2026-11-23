@@ -391,6 +391,24 @@ TEST_CASE("Connection drops 1-RTT packets that arrive before the client Finished
   CHECK_FALSE(run.server.local_close_code());
 }
 
+TEST_CASE("Connection closes with unexpected_message on a TLS KeyUpdate in 1-RTT", "[connection][handshake]") {
+  // RFC 9001 section 6: QUIC endpoints must not use TLS KeyUpdate (found by
+  // h3spec: 1-RTT CRYPTO data never reached TLS).
+  Run run;
+  run.until([&] { return run.client.tls->handshake_complete() && run.client.handshake_done; });
+  REQUIRE(run.server.handshake_confirmed());
+  const std::vector<uint8_t> key_update = {0x18, 0x00, 0x00, 0x01, 0x01};
+  std::vector<uint8_t> frame(32);
+  Writer w(frame);
+  REQUIRE(encode_crypto_header(w, 0, key_update.size()));
+  REQUIRE(w.bytes(key_update));
+  frame.resize(w.offset());
+  run.client.app_frames = frame;
+  run.until([&] { return !run.client.close_codes.empty(); });
+  CHECK(run.server.local_close_code() == 0x010a);  // CRYPTO_ERROR + unexpected_message
+  CHECK(run.client.close_codes == std::vector<uint64_t>{0x010a});
+}
+
 TEST_CASE("Connection processes 1-RTT packets coalesced after the client Finished", "[connection][handshake]") {
   // Chromium sends its Finished and its first request in one datagram; the
   // Handshake packet completes the handshake before the 1-RTT packet is read

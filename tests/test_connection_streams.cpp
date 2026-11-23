@@ -122,6 +122,43 @@ TEST_CASE("Connection enforces stream limits and directions", "[connection]") {
   CHECK(p.conn.stream_send(2, data, false).error() == Error::InvalidState);
 }
 
+TEST_CASE("Connection rejects reserved bits, empty packets, unsent ACKs and RETIRE_CONNECTION_ID",
+          "[connection]") {
+  // Each is a PROTOCOL_VIOLATION (RFC 9000 sections 17.3.1, 12.4, 13.1 and
+  // 19.16; found by h3spec).
+  auto fresh = [] {
+    auto p = make_peer(local_params(10000, 1000, 1), local_params(10000, 1000, 1));
+    p.conn.confirm_handshake();
+    return p;
+  };
+  auto expect_violation = [](Peer& p, Result<size_t> r) {
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == Error::InvalidPacket);
+    CHECK(p.conn.local_close_code() == 0x0a);
+    auto close = p.pull();
+    REQUIRE(close);
+    const auto closes = close->all<ConnectionClose>();
+    REQUIRE(closes.size() == 1);
+    CHECK(closes[0].error_code == 0x0a);
+  };
+  {
+    auto p = fresh();
+    expect_violation(p, p.deliver(encode({Ping{}}), 0x08));
+  }
+  {
+    auto p = fresh();
+    expect_violation(p, p.deliver({}, 0, 4, 0));
+  }
+  {
+    auto p = fresh();
+    expect_violation(p, p.deliver(ack_frame(0, 1000)));
+  }
+  {
+    auto p = fresh();
+    expect_violation(p, p.deliver(encode({RetireConnectionId{1}})));
+  }
+}
+
 TEST_CASE("Connection charges only new bytes against the peer's MAX_DATA (D11)", "[connection]") {
   auto p = make_peer(local_params(10000, 1000, 10), local_params(3000, 10000, 0));
   REQUIRE(p.deliver(encode({Stream{0, 0, bytes("x"), false}})));

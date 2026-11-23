@@ -121,10 +121,46 @@ Status ServerConnection::on_settings(Bytes payload) {
 
 Status ServerConnection::on_control_frame(UniStream& s) {
   // Called with a complete frame payload in s.payload.
-  if (s.frame.type == frame::kSettings) CQ_CHECK(on_settings(s.payload));
-  // GOAWAY, MAX_PUSH_ID and CANCEL_PUSH from a client carry push IDs; this
-  // server never pushes, so their values need no action.
+  if (s.frame.type == frame::kSettings) {
+    CQ_CHECK(on_settings(s.payload));
+    s.payload.clear();
+    return {};
+  }
+  // GOAWAY, MAX_PUSH_ID and CANCEL_PUSH carry exactly one varint, a push ID
+  // when sent by a client (RFC 9114 sections 5.2, 7.2.3, 7.2.7 and 7.1).
+  Reader r(s.payload);
+  auto id = r.varint();
+  if (!id || r.remaining() != 0) return connection_error(code::kFrameError);
   s.payload.clear();
+  if (s.frame.type == frame::kMaxPushId) {
+    if (max_push_id_ && *id < *max_push_id_) return connection_error(code::kIdError);
+    max_push_id_ = *id;
+  } else if (s.frame.type == frame::kCancelPush) {
+    // This server never pushes, but the ID must still be one the client
+    // allowed.
+    if (!max_push_id_ || *id > *max_push_id_) return connection_error(code::kIdError);
+  } else if (s.frame.type == frame::kGoaway) {
+    if (peer_goaway_ && *id > *peer_goaway_) return connection_error(code::kIdError);
+    peer_goaway_ = *id;
+  }
+  return {};
+}
+
+Status ServerConnection::on_decoder_stream(UniStream& s) {
+  // With no dynamic table, no field section needs acknowledging and nothing
+  // was inserted, so only Stream Cancellation is valid (RFC 9204 sections
+  // 4.4.1 to 4.4.3).
+  while (!s.payload.empty()) {
+    const uint8_t first = s.payload[0];
+    if ((first & 0xc0) != 0x40) return connection_error(code::kQpackDecoderStreamError);
+    Reader r(s.payload);
+    auto stream_id = decode_prefix_int(r, 6);
+    if (!stream_id) {
+      if (stream_id.error() == Error::BufferTooShort && s.payload.size() < kMaxEncoderBuffered) return {};
+      return connection_error(code::kQpackDecoderStreamError);
+    }
+    s.payload.erase(s.payload.begin(), s.payload.begin() + static_cast<std::ptrdiff_t>(r.offset()));
+  }
   return {};
 }
 
@@ -229,28 +265,23 @@ Status ServerConnection::process_uni(uint64_t id) {
         f.phase = Phase::Type;
       }
       break;
-    case UniKind::QpackEncoder: {
+    case UniKind::QpackEncoder:
+    case UniKind::QpackDecoder: {
       std::array<uint8_t, 64> buf{};
       for (;;) {
         auto n = read(id, buf, fin);
         if (!n) return critical_closed(n.error());
         if (*n == 0) break;
         s.payload.insert(s.payload.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
-        CQ_CHECK(on_encoder_stream(s));
+        CQ_CHECK(s.kind == UniKind::QpackEncoder ? on_encoder_stream(s) : on_decoder_stream(s));
       }
       break;
     }
-    case UniKind::QpackDecoder:
     case UniKind::Ignored: {
-      // Decoder instructions only matter with a dynamic table; discard them.
       std::array<uint8_t, 256> buf{};
       for (;;) {
         auto n = read(id, buf, fin);
-        if (!n) {
-          if (s.kind == UniKind::QpackDecoder) return critical_closed(n.error());
-          break;
-        }
-        if (*n == 0) break;
+        if (!n || *n == 0) break;
       }
       break;
     }
@@ -267,6 +298,8 @@ Status ServerConnection::validate_request(const std::vector<Header>& headers, bo
   bool regular_seen = false;
   bool method = false, scheme = false, path = false, authority = false;
   bool is_connect = false;
+  bool needs_authority = false;  // http and https (RFC 9114 section 4.3.1)
+  bool host = false;
   for (const Header& h : headers) {
     if (h.name.empty()) return fail(Error::InvalidFrame);
     for (char c : h.name) {
@@ -284,11 +317,13 @@ Status ServerConnection::validate_request(const std::vector<Header>& headers, bo
         is_connect = h.value == "CONNECT";
       } else if (h.name == ":scheme") {
         seen = &scheme;
+        needs_authority = h.value == "http" || h.value == "https";
       } else if (h.name == ":path") {
         seen = &path;
         if (h.value.empty()) return fail(Error::InvalidFrame);
       } else if (h.name == ":authority") {
         seen = &authority;
+        if (h.value.empty()) return fail(Error::InvalidFrame);
       } else {
         return fail(Error::InvalidFrame);
       }
@@ -299,12 +334,18 @@ Status ServerConnection::validate_request(const std::vector<Header>& headers, bo
     regular_seen = true;
     if (is_connection_specific(h.name)) return fail(Error::InvalidFrame);
     if (h.name == "te" && h.value != "trailers") return fail(Error::InvalidFrame);
+    if (h.name == "host") {
+      if (h.value.empty()) return fail(Error::InvalidFrame);
+      host = true;
+    }
   }
   if (trailers) return {};
   if (!method) return fail(Error::InvalidFrame);
   if (is_connect) {
     if (!authority || scheme || path) return fail(Error::InvalidFrame);
   } else if (!scheme || !path) {
+    return fail(Error::InvalidFrame);
+  } else if (needs_authority && !authority && !host) {
     return fail(Error::InvalidFrame);
   }
   return {};
