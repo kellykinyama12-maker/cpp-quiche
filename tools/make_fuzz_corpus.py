@@ -76,18 +76,34 @@ def main():
     write("fuzz_recv_buf", "reset", b"\x00\x00\x00\x10" + stream[:16] + b"\x01\x08" + b"\x02\x00\x40\x01\x10")
     write("fuzz_recv_buf", "shutdown", b"\x00\x00\x00\x10" + stream[:16] + b"\x03" + b"\x04\x00\x10\x00\x01\x10")
 
-    # 1-RTT frames: each packet is (len u8, plaintext frames).
+    # 1-RTT frames: a mode byte (0 raw streams, 1 HTTP/3), then packets of
+    # (len u8, plaintext frames).
     def pkt(frames):
         return bytes([len(frames)]) + frames
     stream0 = bytes.fromhex("0f000005") + b"hello"          # STREAM id 0, off 0, len 5, FIN
     stream4 = bytes.fromhex("0e04004040") + bytes(range(64))  # STREAM id 4, off 0, len 64
-    write("fuzz_connection_frames", "streams", pkt(stream0) + pkt(stream4) + pkt(bytes.fromhex("01")))
-    write("fuzz_connection_frames", "control", pkt(bytes.fromhex(
+    write("fuzz_connection_frames", "streams", b"\x00" + pkt(stream0) + pkt(stream4) + pkt(bytes.fromhex("01")))
+    write("fuzz_connection_frames", "control", b"\x00" + pkt(bytes.fromhex(
         "0500" "09"        # STOP_SENDING 0, 9
         "040005" "05"      # RESET_STREAM 4, 5, final 5
         "104fa0"           # MAX_DATA 4000
         "12" "0a"          # MAX_STREAMS bidi 10
         "1a0102030405060708")) + pkt(bytes.fromhex("0200000000")))  # PATH_CHALLENGE; ACK 0
+    # HTTP/3: client control stream 2 (type 0, SETTINGS), a GET on stream 0
+    # (QPACK static: :method GET, :scheme https, :path /), and a POST with DATA.
+    control = bytes([0x00, 0x04, 0x03, 0x06, 0x44, 0x00])     # SETTINGS {0x06: 1024}
+    get = bytes([0x01, 0x05, 0x00, 0x00, 0xd1, 0xd7, 0xc1])  # HEADERS: GET https /
+    post = bytes([0x01, 0x05, 0x00, 0x00, 0xd4, 0xd7, 0xc1]) + bytes([0x00, 0x03]) + b"abc"
+    def stream(sid, data, fin):
+        return bytes([0x0f if fin else 0x0e, sid, 0x00, 0x40 | (len(data) >> 8), len(data) & 0xff]) + data
+    write("fuzz_connection_frames", "h3_get", b"\x01" + pkt(stream(2, control, False)) + pkt(stream(0, get, True)) +
+          pkt(stream(4, post, True)) + pkt(bytes.fromhex("0200000000")))
+
+    # QPACK: selector 0 = field section (RFC 9204 B.1, and a literal-name
+    # section), 1 = Huffman string (RFC 7541 C.4.1).
+    write("fuzz_qpack", "rfc9204_b1", b"\x00" + bytes.fromhex("0000510b2f696e6465782e68746d6c"))
+    write("fuzz_qpack", "literals", b"\x00" + bytes.fromhex("0000d9" "5f1d03313233" "2a82a8eb83a8eb10649cbf"))
+    write("fuzz_qpack", "huffman", b"\x01" + bytes.fromhex("f1e3c2e5f23a6ba0ab90f4ff"))
 
     # Client Initial plaintext for accept(): (len u16, frames). The RFC 9001
     # client Initial CRYPTO frame carries a real ClientHello (no ALPN or QUIC

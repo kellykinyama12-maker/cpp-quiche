@@ -30,6 +30,9 @@ Intentional behavior differences that are not defects are listed in
 | D18 | Medium | Connection | Connection-ID transport parameters are never validated |
 | D19 | Medium | Connection | Initial keys are discarded late, Handshake keys never, and recovery is not told |
 | D20 | Medium | Connection | The server processes 1-RTT packets before the client Finished is verified |
+| D21 | Medium | HTTP/3 | Stream and frame rules of RFC 9114 are not enforced |
+| D22 | Medium | HTTP/3 | Request headers are not validated (pseudo-headers, case, connection-specific fields) |
+| D23 | Medium | HTTP/3 | Stream data is read eagerly, so flow control no longer limits buffered bodies |
 
 ## D1. ServerHello random comes from the clock
 
@@ -489,6 +492,82 @@ handshake completes.
 **cpp-quiche:** the server drops 1-RTT packets until the handshake completes;
 the client retransmits them. Covered by the "1-RTT packets that arrive
 before the client Finished" test.
+
+## D21. HTTP/3 stream and frame rules not enforced
+
+**Location:** `lib/src/h3_connection.dart`, `_parseUniStreams` (lines
+779-923) and `_parseRequestStreams` (lines 925-1010). No HTTP/3 error code
+(`H3Error` in `h3_error.dart`) is ever raised by the connection.
+
+- The first control-stream frame is consumed and `_settingsParsed` is set
+  whether or not it is SETTINGS (lines 838-878), so a missing SETTINGS goes
+  unnoticed (RFC 9114 section 6.2.1: H3_MISSING_SETTINGS).
+- A second SETTINGS, DATA/HEADERS on the control stream, and the reserved
+  HTTP/2 frame types are skipped instead of H3_FRAME_UNEXPECTED (section
+  7.2.8).
+- SETTINGS on a request stream is ignored (line 990) and DATA before HEADERS
+  is delivered as a data event (line 988); both are H3_FRAME_UNEXPECTED.
+- Duplicate control or QPACK streams, a client push stream, and closing a
+  critical stream are not detected (H3_STREAM_CREATION_ERROR,
+  H3_CLOSED_CRITICAL_STREAM).
+- Duplicate setting identifiers and HTTP/2 setting identifiers are not
+  rejected (H3_SETTINGS_ERROR, section 7.2.4.1).
+
+**Impact:** a peer that violates the protocol keeps a working connection
+instead of being closed, and state machines downstream see sequences they
+were not designed for (for example body data with no request).
+
+**Suggested fix:** map each of these cases to the RFC 9114 error and close
+the connection with it.
+
+**cpp-quiche:** `h3::ServerConnection` closes the connection with the RFC
+9114 or RFC 9204 code for each case; covered by the "connection errors
+follow RFC 9114 and RFC 9204" test.
+
+## D22. Request headers not validated
+
+**Location:** `lib/src/h3_connection.dart`, `_parseRequestStreams` line
+982: decoded headers are delivered as they are.
+
+**Impact:** RFC 9114 section 4.1.2 says malformed requests MUST be treated as
+a stream error (H3_MESSAGE_ERROR). Dart forwards requests with upper-case
+field names, pseudo-headers after regular fields or in trailers, duplicate
+or unknown pseudo-headers, missing `:method`/`:scheme`/`:path`, and
+connection-specific fields (`connection`, `transfer-encoding`, ...). A
+server or proxy built on it (dart-apache) then has to get these right
+itself; mismatches between layers are the usual source of request
+smuggling.
+
+**Suggested fix:** validate per RFC 9114 sections 4.2 and 4.3 before
+emitting the headers event, and reset the stream with H3_MESSAGE_ERROR.
+
+**cpp-quiche:** `ServerConnection::validate_request` applies those rules and
+resets the stream (RESET_STREAM and STOP_SENDING with H3_MESSAGE_ERROR); a
+stream that ends before HEADERS gets H3_REQUEST_INCOMPLETE. Covered by the
+"malformed requests" test.
+
+## D23. Eager reads defeat flow control
+
+**Location:** `lib/src/h3_connection.dart` lines 750-776: every `poll` reads
+up to 16 x 8 KiB from each readable stream into the stream's `_buf`, whatever
+the application has consumed, and DATA payloads are copied into events.
+Header blocks are decoded with a fixed 1 MiB limit (line 982) rather than
+the `SETTINGS_MAX_FIELD_SECTION_SIZE` the server advertises.
+
+**Impact:** reading a QUIC stream returns its flow-control credit, so the
+peer may keep sending as long as Dart keeps polling. Request bodies the
+application has not consumed accumulate in memory, up to the peer's sending
+rate, on every stream at once. The poll loop also visits every stream the
+connection has ever seen.
+
+**Suggested fix:** parse frame headers from the stream incrementally and
+let the application read DATA payloads directly, so unread bytes stay in
+the QUIC receive buffer and flow control applies.
+
+**cpp-quiche:** `ServerConnection` reads only frame headers and HEADERS
+payloads itself (bounded by the advertised field-section size);
+`recv_body` reads DATA payloads straight from the QUIC stream. Only
+readable streams are visited.
 
 ## Related plan items
 

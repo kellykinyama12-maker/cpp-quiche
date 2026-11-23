@@ -1,7 +1,9 @@
-// Fuzzes 1-RTT frame handling in an established server connection. The input
-// is a sequence of packets, each `len: u8` followed by that many plaintext
-// frame bytes, protected with the client's 1-RTT keys. After each packet the
-// target reads every readable stream, writes to it, advances the clock 20 ms
+// Fuzzes 1-RTT frame handling in an established server connection and, in
+// HTTP/3 mode, the cq::h3::ServerConnection on top. The input is a mode byte
+// (bit 0: HTTP/3), then a sequence of packets, each `len: u8` followed by that
+// many plaintext frame bytes, protected with the client's 1-RTT keys. After
+// each packet the target reads (or, in HTTP/3 mode, serves) every readable
+// stream, writes to it, advances the clock 20 ms
 // per packet, fires the loss timer every few rounds, and drains send().
 // Invariants: connection-level flow control holds, every datagram fits the
 // limit, and bytes in flight stay within the congestion window except probes.
@@ -10,10 +12,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 #include "cq/connection.h"
+#include "cq/h3/connection.h"
 #include "../tests/vectors/rfc_packet_vectors.inc"
 
 using namespace cq;
@@ -50,6 +54,10 @@ TransportParams params() {
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  if (size == 0) return 0;
+  // First byte: bit 0 selects HTTP/3 mode, where cq::h3::ServerConnection
+  // parses the streams instead of raw stream reads.
+  const bool h3_mode = (data[0] & 1) != 0;
   auto conn = Connection::server(kVersion1, kOdcid, kScid, params());
   if (!conn) bug();
   auto initial = unhex(test::rfc::v1_client_protected);
@@ -64,8 +72,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
   std::vector<uint8_t> out(1500);
   std::vector<uint8_t> read_buf(512);
+  std::optional<h3::ServerConnection> server_h3;
+  if (h3_mode) {
+    conn->confirm_handshake();
+    server_h3.emplace(*conn);
+  }
   uint64_t pn = 0;
-  size_t i = 0;
+  size_t i = 1;
   while (i < size) {
     const size_t len = data[i++];
     if (i + len > size) break;
@@ -91,9 +104,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (!conn->recv(pkt, now)) return 0;
     if (conn->rx_data() > 4000 + 4000) bug();
 
-    for (uint64_t id : conn->readable()) {
-      (void)conn->stream_recv(id, read_buf);
-      (void)conn->stream_send(id, Bytes(read_buf.data(), 100), (pn & 1) != 0);
+    if (server_h3) {
+      if (!server_h3->process()) {
+        if (!server_h3->close_code()) bug();
+      }
+      while (auto ev = server_h3->poll()) {
+        if (ev->type == h3::Event::Type::Headers && !ev->trailers) {
+          const std::vector<h3::Header> resp = {{":status", "200"}};
+          if (server_h3->send_response(ev->stream_id, resp, false))
+            (void)server_h3->send_body(ev->stream_id, Bytes(read_buf.data(), 100), true);
+        } else if (ev->type == h3::Event::Type::Data) {
+          while (server_h3->recv_body(ev->stream_id, read_buf)) {
+          }
+        }
+      }
+    } else {
+      for (uint64_t id : conn->readable()) {
+        (void)conn->stream_recv(id, read_buf);
+        (void)conn->stream_send(id, Bytes(read_buf.data(), 100), (pn & 1) != 0);
+      }
     }
     if (pn % 3 == 0) {
       if (const auto t = conn->next_timeout()) {

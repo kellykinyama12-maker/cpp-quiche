@@ -370,6 +370,13 @@ Status Connection::process_application_packet(MutBytes packet, wire::Header head
 
 // ---- TLS ----------------------------------------------------------------------------
 
+void Connection::close(uint64_t error_code, bool application) noexcept {
+  if (closed_ || close_pending_) return;
+  local_close_code_ = error_code;
+  close_application_ = application;
+  close_pending_ = true;
+}
+
 std::unexpected<Error> Connection::fail_connection(Error e) {
   if (!close_pending_ && !closed_ && !local_close_code_) {
     uint64_t code = transport_error_code(e);
@@ -848,13 +855,22 @@ Result<size_t> Connection::send_acknowledgements(MutBytes out) {
 
 Result<size_t> Connection::write_close(MutBytes out) {
   if (!peer_scid_) return fail(Error::Done);
-  const wire::Frame close = wire::ConnectionClose{*local_close_code_, 0, {}};
+  const bool one_rtt = app_send_keys_ && handshake_confirmed_;
+  // Application closes are only readable in 1-RTT; before that they become
+  // transport APPLICATION_ERROR (0x0c) without the code (RFC 9000 10.2.3).
+  wire::Frame close = wire::ConnectionClose{*local_close_code_, 0, {}};
+  if (close_application_) {
+    if (one_rtt) {
+      close = wire::ApplicationClose{*local_close_code_, {}};
+    } else {
+      close = wire::ConnectionClose{0x0c, 0, {}};
+    }
+  }
   std::vector<uint8_t> frame(wire::wire_len(close));
   Writer w(frame);
   CQ_CHECK(wire::encode_frame(w, close));
   // The highest level the peer can read (RFC 9000 section 10.2.3).
-  if (app_send_keys_ && handshake_confirmed_)
-    return seal_packet(wire::PacketType::Short, application_space_, *app_send_keys_, frame, out);
+  if (one_rtt) return seal_packet(wire::PacketType::Short, application_space_, *app_send_keys_, frame, out);
   if (handshake_send_keys_ && !handshake_discarded_)
     return seal_packet(wire::PacketType::Handshake, handshake_space_, *handshake_send_keys_, frame, out);
   if (!initial_discarded_) return seal_packet(wire::PacketType::Initial, initial_space_, initial_keys_.seal, frame, out);

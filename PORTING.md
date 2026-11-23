@@ -128,7 +128,23 @@ closing-state retransmission and client connections.
 | Scheduling | Sorted ID list per packet, priorities ignored (D13) | Ordered sets by urgency, then non-incremental by ID, then incremental round-robin | RFC 9218 priorities; O(log n) per change |
 | MAX_DATA next value | `consumed + window` | Never lower than the current limit, capped at 2^62-1 | A shrinking window must not lower an advertised limit |
 
+## HTTP/3 and QPACK (`cq/h3/`, Q8)
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| QPACK dynamic table | Implemented (encoder inserts after two uses) | Not used: `SETTINGS_QPACK_MAX_TABLE_CAPACITY` 0, no encoder/decoder streams opened; a peer's dynamic reference is QPACK_DECOMPRESSION_FAILED, any encoder instruction other than capacity 0 is QPACK_ENCODER_STREAM_ERROR | Smallest correct subset (RFC 9204 sections 3.2.3, 4.2); the dynamic table is later work |
+| Huffman decoding | 5,000-line generated nibble state machine | Code table from the same source (`tools/gen_h3_tables.py`), decoded per code length | Small table; checked against RFC 7541 Appendix C |
+| Prefix integers | Unbounded continuation loop | At most 62 bits | Malformed input cannot shift past 64 bits |
+| Stream and frame rules | Not enforced (D21) | RFC 9114 and RFC 9204 connection errors | Protocol correctness |
+| Request validation | None (D22) | Pseudo-header, case and connection-specific rules; H3_MESSAGE_ERROR / H3_REQUEST_INCOMPLETE stream errors | RFC 9114 sections 4.1.2-4.3 |
+| Stream reading | Eager, 128 KiB per stream per poll (D23) | Frame headers and HEADERS only; bodies through `recv_body` | Flow control stays meaningful |
+| Header size limit | 1 MiB, not advertised | `SETTINGS_MAX_FIELD_SECTION_SIZE` (64 KiB default), advertised; larger HEADERS reset with H3_EXCESSIVE_LOAD | RFC 9114 section 4.2.2 |
+| Response body | Each `sendData` frames and buffers the whole chunk | `send_body` accepts what stream credit allows, as one DATA frame | Back-pressure (doc 23) |
+| Unknown uni stream types | Buffered | STOP_SENDING with H3_STREAM_CREATION_ERROR, data discarded | RFC 9114 section 6.2 |
+| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, PRIORITY_UPDATE, extended CONNECT, HTTP datagrams, WebTransport | Surfaced as events; extended CONNECT, datagrams and WebTransport supported | Control frames parsed and ignored; the rest not yet | Q9 and later |
+
 ## Not yet ported
 
 The rest of the connection state machine (see above), CUBIC/BBR and pacing,
-path validation, HTTP/3, and QPACK. See doc 24 phases Q7-Q10.
+path validation, the QPACK dynamic table, and WebTransport. See doc 24 phases
+Q7-Q10.

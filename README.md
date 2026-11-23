@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-8)
+## Status (sprints 1-9)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -25,18 +25,22 @@ RFC 8448 TLS 1.3 traces).
 | QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
-| UDP server and interop (sprint 8) | `apps/cq_server.cpp` | hq-interop server (Winsock/POSIX); interoperates with aioquic, including 30% packet loss |
+| UDP server and interop (sprint 8) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic, including 30% packet loss |
+| HTTP/3 and QPACK (sprint 9) | `cq/h3/connection.h`, `cq/h3/qpack.h` | Sans-I/O HTTP/3 server: control stream and SETTINGS, request streams with back-pressured bodies, RFC 9114/9204 errors; static-table QPACK with Huffman |
 
-Next: Q8 HTTP/3 (frames, QPACK, control streams) on top of `cq::Connection`,
-then interop with curl, quiche and Chrome over h3.
+Next: Chrome/curl/quiche interop over h3, the QPACK dynamic table, GOAWAY
+and graceful shutdown, then plugging `cq::h3` into the C++ dart-apache server
+(doc 23).
 
 ## Interop
 
-`cq_server` serves hq-interop (HTTP/0.9 over QUIC, the QUIC interop runner's
-protocol). `tools/interop_aioquic.py` runs an independent client, aioquic,
-against it: handshake, a 1 MB transfer, 20 concurrent streams, Version
-Negotiation, ChaCha20, and with `--loss` the same transfers through a proxy
-that drops that fraction of datagrams in each direction.
+`cq_server` serves HTTP/3 (ALPN `h3`) and hq-interop (HTTP/0.9 over QUIC,
+the QUIC interop runner's protocol). `tools/interop_aioquic.py` runs an
+independent client, aioquic, against it: handshake, a 1 MB transfer, 20
+concurrent streams, Version Negotiation, ChaCha20, and over HTTP/3 a GET, a
+1 MB response, 20 concurrent requests and a POST body; with `--loss` the
+same transfers go through a proxy that drops that fraction of datagrams in
+each direction.
 
 ```powershell
 python -m venv build\interop-venv
@@ -93,13 +97,15 @@ Set `CQ_FUZZ_DUMP=path` to have the standalone driver write each input to
   (inputs from https://www.rfc-editor.org/rfc/).
 - `tests/vectors/rfc8448_vectors.inc`:
   `python tools/extract_rfc8448_vectors.py rfc8448.txt tests/vectors/rfc8448_vectors.inc`.
+- `src/h3/tables.inc` (Huffman code, QPACK static table):
+  `python tools/gen_h3_tables.py ../dart-quiche/lib/src src/h3/tables.inc`.
 - `fuzz/corpus/`: `python tools/make_fuzz_corpus.py`.
 
 ## Layout
 
 ```
 include/cq/        public headers (no third-party includes)
-src/core|wire|crypto|tls|stream|recovery/
+src/core|wire|crypto|tls|stream|recovery|h3/
 apps/              cq_server (UDP hq-interop server)
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus

@@ -71,6 +71,11 @@ class Connection {
   void set_peer_transport_params(const wire::TransportParams& params);
   // The handshake is complete; queues HANDSHAKE_DONE (RFC 9001 section 4.1.2).
   void confirm_handshake() noexcept;
+  // Closes the connection: the next send() writes CONNECTION_CLOSE with
+  // `error_code`, as an application close (frame 0x1d; before the handshake
+  // is confirmed, a transport APPLICATION_ERROR per RFC 9000 section 10.2.3)
+  // or a transport close. Ignored once closing.
+  void close(uint64_t error_code, bool application = true) noexcept;
 
   // Processes complete packets from a possibly coalesced datagram in place
   // and returns the number of bytes consumed. Processing stops before a
@@ -226,6 +231,7 @@ class Connection {
   uint64_t bytes_received_ = 0;
   uint64_t bytes_sent_ = 0;
   std::optional<uint64_t> local_close_code_;
+  bool close_application_ = false;
   bool close_pending_ = false;
   bool max_data_pending_ = false;
   bool max_streams_bidi_pending_ = false;
