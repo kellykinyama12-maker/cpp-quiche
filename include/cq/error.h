@@ -26,6 +26,13 @@ enum class Error : uint8_t {
   // A TLS handshake failure; the session's alert() has the TLS alert, sent as
   // CRYPTO_ERROR 0x0100 + alert.
   TlsAlert,
+  // Local stream API results. The application error code is available from
+  // the stream (RecvBuf::error(), SendBuf::error()); never sent to the peer.
+  StreamStopped,
+  StreamReset,
+  // The peer forced more reassembly state than the implementation keeps
+  // (for example, too many disjoint STREAM fragments).
+  ExcessiveLoad,
 };
 
 const char* to_string(Error e) noexcept;

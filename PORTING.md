@@ -69,8 +69,25 @@ immediate ACK-only replies. Initial datagrams below 1200 bytes are rejected.
 Retry, migration, and client connections are not implemented yet; unsupported
 packet types or frames return an explicit error.
 
+## Streams and flow control (`cq/stream/`, Q5)
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| Receive storage | `SplayTreeMap` of per-frame `RangeBuf` chunks, split on overlap | One contiguous buffer from the read offset plus a `RangeSet` of received ranges; only gaps are copied | Fewer allocations; overlap handling is a range lookup |
+| Receive fragments | Unbounded | At most 1024 disjoint ranges past the read offset, then `ExcessiveLoad` | A peer sending every other byte cannot grow the chunk tree without bound |
+| Receive after reset | Zero-length FIN buffer queued; `emit` throws `streamReset` | `read` returns `StreamReset` once, then `Done`; RESET_STREAM past the stream limit is `FlowControl` | Same signal, no buffered sentinel; the Dart code did not check the limit on reset |
+| Send storage | List of up to 4096-byte `RangeBuf` chunks with per-chunk emit cursors | One buffer from the acknowledged offset; lost ranges in a `RangeSet` | Retransmission marks a range instead of rewinding chunk cursors |
+| Retransmission | Rewinds cursors over the whole range | Marks only bytes not acknowledged since the frame was sent | Avoids resending data acked by a later ACK |
+| FIN delivery | Implied by the offset of the last emitted byte | Tracked separately (sent, acked); a lost FIN-only frame is resent | Fixes D12; the stream completes only once the FIN is acknowledged |
+| Write after a truncated FIN | `write` returns bytes accepted and drops the FIN | Same | Matches Dart and Rust quiche |
+| Stream table | `StreamMap` exists but the connection uses its own map (D9, D13) | `StreamMap` is the only table; limits, initiator rule and collected IDs enforced | RFC 9000 sections 2.1 and 4.6 |
+| Collected IDs | `HashSet<int>` (unbounded) | `RangeSet` per stream type, merged as streams finish | Bounded memory for long connections |
+| Peer stream credit | Refilled from the highest ID seen (`connection.dart`) | Grows by one per collected peer stream (`StreamMap` semantics) | Bounds concurrency, not just total streams |
+| Scheduling | Sorted ID list per packet, priorities ignored (D13) | Ordered sets by urgency, then non-incremental by ID, then incremental round-robin | RFC 9218 priorities; O(log n) per change |
+| MAX_DATA next value | `consumed + window` | Never lower than the current limit, capped at 2^62-1 | A shrinking window must not lower an advertised limit |
+
 ## Not yet ported
 
-The rest of the connection state machine, recovery, congestion control,
-streams and flow control, path validation, HTTP/3, and QPACK. See doc 24
-phases Q5-Q10.
+The rest of the connection state machine (1-RTT packets, STREAM and flow-control
+frames, connection-level limits from D10 and D11), recovery, congestion control,
+path validation, HTTP/3, and QPACK. See doc 24 phases Q6-Q10.

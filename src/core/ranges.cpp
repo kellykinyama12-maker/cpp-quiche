@@ -28,6 +28,25 @@ void RangeSet::insert(uint64_t start, uint64_t end) {
   }
 }
 
+void RangeSet::remove(uint64_t start, uint64_t end) {
+  if (start >= end) return;
+  // First range that ends after `start`.
+  auto first = std::lower_bound(ranges_.begin(), ranges_.end(), start,
+                                [](const Range& r, uint64_t v) { return r.end <= v; });
+  auto last = first;
+  std::optional<Range> left;
+  std::optional<Range> right;
+  while (last != ranges_.end() && last->start < end) {
+    if (last->start < start) left = Range{last->start, start};
+    if (last->end > end) right = Range{end, last->end};
+    ++last;
+  }
+  if (first == last) return;
+  auto pos = ranges_.erase(first, last);
+  if (right) pos = ranges_.insert(pos, *right);
+  if (left) ranges_.insert(pos, *left);
+}
+
 void RangeSet::remove_until(uint64_t largest) {
   auto it = ranges_.begin();
   while (it != ranges_.end() && it->end <= largest + 1) ++it;

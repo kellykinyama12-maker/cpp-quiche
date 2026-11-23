@@ -65,6 +65,17 @@ def main():
         ops += off.to_bytes(2, "big") + bytes([ln]) + flight[off:off + ln]
     write("fuzz_handshake_reader", "rfc8448_flight", ops)
 
+    # STREAM reassembly: out-of-order writes, a FIN, interleaved reads.
+    stream = bytes(range(200))
+    ops = b""
+    for off, ln in ((100, 100), (0, 120), (50, 20)):
+        fin = 4 if off + ln == 200 else 0
+        ops += bytes([0 | fin]) + off.to_bytes(2, "big") + bytes([ln]) + stream[off:off + ln]
+        ops += b"\x01\x40"
+    write("fuzz_recv_buf", "reorder_fin", ops + b"\x01\xff\x01\xff")
+    write("fuzz_recv_buf", "reset", b"\x00\x00\x00\x10" + stream[:16] + b"\x01\x08" + b"\x02\x00\x40\x01\x10")
+    write("fuzz_recv_buf", "shutdown", b"\x00\x00\x00\x10" + stream[:16] + b"\x03" + b"\x04\x00\x10\x00\x01\x10")
+
 
 if __name__ == "__main__":
     main()

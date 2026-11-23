@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-3)
+## Status (sprints 1-4)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -23,9 +23,10 @@ RFC 8448 TLS 1.3 traces).
 | TLS 1.3 handshake (sprint 2) | `cq/tls/server.h`, `cq/tls/client.h` | Sans-I/O; full 1-RTT handshake; RFC 8448 section 3 trace passes byte for byte |
 | CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
 | QUIC connection packet skeleton (sprint 3) | `cq/connection.h` | Server-side Initial/Handshake receive, coalesced packet split, CRYPTO delivery, encrypted ACKs |
+| Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 
-Next: PSK resumption, 0-RTT and HelloRetryRequest (Q4b), then Q5 streams and
-Q6 recovery before completing the Q7 connection state machine.
+Next: wire streams into `cq::Connection` (1-RTT packets, STREAM and
+flow-control frames), then Q6 recovery and Q4b (PSK, 0-RTT, HelloRetryRequest).
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -75,7 +76,7 @@ build\mingw-release\fuzz_unprotect.exe --iterations=1000000 --seed=42 fuzz\corpu
 
 ```
 include/cq/        public headers (no third-party includes)
-src/core|wire|crypto|tls/
+src/core|wire|crypto|tls|stream/
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus
 tools/             dependency fetch and generators

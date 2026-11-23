@@ -18,6 +18,11 @@ Intentional behavior differences that are not defects are listed in
 | D6 | Medium | TLS driver | A ClientHello split across Initial packets is parsed before it is complete |
 | D7 | Medium | TLS | The server does not negotiate ALPN; it echoes its configured protocol |
 | D8 | Latent | TLS driver | 1-RTT keys are first installed from a placeholder transcript |
+| D9 | High | Connection | Peer stream limits are not enforced, and collected streams are recreated by late frames |
+| D10 | High | Connection | The connection-level receive limit (MAX_DATA) is never checked |
+| D11 | Medium | Connection | Retransmitted bytes are charged against the connection send credit again |
+| D12 | Medium | Streams | A FIN-only write on an idle or fully acknowledged stream is never sent |
+| D13 | Low | Connection | The stream scheduler sorts every stream per packet and ignores priorities |
 
 ## D1. ServerHello random comes from the clock
 
@@ -182,6 +187,130 @@ Finished is built.
 
 **cpp-quiche:** application secrets are derived once, from the transcript
 through the server Finished.
+
+## D9. Stream limits are not enforced; collected streams come back
+
+**Location:** `lib/src/connection.dart`, `_getOrCreateStream` (lines
+1727-1770), called for every inbound STREAM and RESET_STREAM frame (lines
+815-827). `_collectCompletedStreams` (lines 1781-1792) and the MAX_STREAMS
+refill in `send` (lines 1162-1169).
+
+`StreamMap` in `stream.dart` implements `streamLimit` checks and a
+collected-ID set, but nothing constructs it. The connection keeps its own
+`Map<int, Stream>`, which:
+
+- creates a stream for any ID the peer names, without comparing it to the
+  advertised `initial_max_streams_*` / MAX_STREAMS value;
+- does not check that a peer-referenced stream is one the peer may open
+  (a client can send STREAM frames for server-initiated IDs);
+- refills MAX_STREAMS from the highest ID seen (`_peerBidiOpened + 128`),
+  not from streams that have finished;
+- forgets collected streams entirely, so a late or retransmitted frame for a
+  finished stream creates a fresh one.
+
+**Impact:** RFC 9000 sections 4.6 and 19.8 require STREAM_LIMIT_ERROR and
+STREAM_STATE_ERROR. A peer can open an unbounded number of concurrent
+streams, each with a 16 MiB receive window, which is a memory exhaustion
+vector. A recreated stream can deliver duplicate data to the application as
+a new request.
+
+**Suggested fix:** route stream creation through `StreamMap.getOrCreate` and
+`StreamMap.collect`, and grant MAX_STREAMS credit from collection.
+
+**cpp-quiche:** `stream::StreamMap` enforces both limits and the initiator
+rule, and keeps collected IDs as ranges per stream type so they are never
+recreated. Credit grows by one per collected peer stream.
+
+## D10. Connection receive limit not enforced
+
+**Location:** `lib/src/connection.dart`. `_localFc` (lines 129-133) is only
+fed by `streamRecv` (line 1899) and read by the MAX_DATA update in `send`
+(lines 1154-1158). Inbound STREAM data (line 816) is never compared with
+`_localFc.maxData`.
+
+**Impact:** RFC 9000 section 4.1 requires FLOW_CONTROL_ERROR when the sum
+of the highest offsets received on all streams exceeds MAX_DATA. Together
+with D9, a peer can make the server buffer up to 16 MiB per stream on any
+number of streams.
+
+**Suggested fix:** sum the growth of each stream's highest received offset
+(the `maxDataDelta` RecvBuf already computes for resets) and close with
+FLOW_CONTROL_ERROR past the limit.
+
+**cpp-quiche:** `RecvBuf::write` returns the growth of the highest received
+offset so the connection can charge it. The connection-level check is part
+of wiring streams into `cq::Connection` (Q7).
+
+## D11. Retransmissions consume connection send credit again
+
+**Location:** `lib/src/connection.dart`, `_sentTotal` (lines 117-123,
+incremented at line 1260 for every emitted STREAM frame).
+
+The comment on `_sentTotal` notes that retransmitted offsets are counted
+again. RFC 9000 section 4.1 counts the highest offset sent on each stream,
+not bytes on the wire.
+
+**Impact:** on a lossy path each retransmission lowers the remaining
+connection credit. Once `_sentTotal` reaches the peer's MAX_DATA the sender
+stops even though the peer considers credit available, and the peer has no
+reason to send more. The connection can stall until the peer's own
+heuristic raises MAX_DATA.
+
+**Suggested fix:** charge only growth past each stream's highest sent
+offset.
+
+**cpp-quiche:** `SendBuf::emit_off()` exposes the highest offset sent;
+retransmissions do not move it. The connection will charge only its growth.
+
+## D12. FIN-only write lost on an idle stream
+
+**Location:** `lib/src/send_buf.dart`, `SendBuf.write`, lines 118-120.
+
+```dart
+if (ackOff() >= maxOffWanted) {
+  return data.length; // Treat as a successful no-op write.
+}
+```
+
+For `write(empty, fin: true)` on a fresh stream, or after everything written
+has been acknowledged, `ackOff() == _off == maxOffWanted`. The method
+returns before adding the zero-length FIN buffer at lines 122-128.
+`_finOff` is set, but `Stream.isFlushable()` requires a non-empty `_data`, so
+the stream is never scheduled and the FIN is never sent.
+
+**Impact:** a stream closed with an empty FIN after its data was
+acknowledged never completes on the peer. HTTP/3 request bodies are not
+affected (`_writeData` always frames a DATA header), but raw stream users
+are: `WebTransportSession` uni and bidi writes (`webtransport.dart` lines
+379 and 403) pass the caller's data straight through.
+
+**Suggested fix:** drop the early return, or skip it when `fin` is set.
+
+**cpp-quiche:** `SendBuf` tracks FIN delivery separately from data
+(`fin_sent_`, `fin_acked_`), so a FIN-only write is emitted, retransmitted
+if lost, and must be acknowledged before the stream completes. Covered by
+the "FIN-only write on an idle stream (D12)" test.
+
+## D13. Scheduler sorts per packet and ignores priority
+
+**Location:** `lib/src/connection.dart`, stage 3 of the packet builder,
+lines 1213-1266.
+
+Each `send()` copies and sorts every stream ID (`_streams.keys.toList()
+..sort()`) and walks all of them to find flushable ones. The urgency and
+incremental flags in `StreamPriorityKey` are never consulted, because the
+connection does not use `StreamMap`.
+
+**Impact:** CPU cost per packet is O(n log n) in the number of open streams,
+including idle ones. HTTP/3 priorities (RFC 9218) have no effect.
+
+**Suggested fix:** keep a set of flushable streams ordered by priority, as
+`StreamMap` already does.
+
+**cpp-quiche:** `StreamMap` keeps readable, writable and flushable sets
+ordered by urgency, then non-incremental streams by ID, then incremental
+streams round-robin (`rotate_flushable` moves a stream behind its peers
+after its turn).
 
 ## Related plan items
 

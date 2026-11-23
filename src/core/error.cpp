@@ -19,6 +19,9 @@ const char* to_string(Error e) noexcept {
     case Error::StreamLimit: return "StreamLimit";
     case Error::IdLimit: return "IdLimit";
     case Error::TlsAlert: return "TlsAlert";
+    case Error::StreamStopped: return "StreamStopped";
+    case Error::StreamReset: return "StreamReset";
+    case Error::ExcessiveLoad: return "ExcessiveLoad";
   }
   return "Unknown";
 }
@@ -40,6 +43,9 @@ uint64_t transport_error_code(Error e) noexcept {
     case Error::InvalidVersion:
     case Error::CryptoFail:
     case Error::Done: return 0x0a;                   // PROTOCOL_VIOLATION
+    case Error::StreamStopped:
+    case Error::StreamReset:
+    case Error::ExcessiveLoad: return 0x01;          // INTERNAL_ERROR
   }
   return 0x01;  // INTERNAL_ERROR
 }

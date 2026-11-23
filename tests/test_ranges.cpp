@@ -61,3 +61,18 @@ TEST_CASE("RangeSet evicts the smallest range when over capacity", "[ranges]") {
   for (uint64_t i = 0; i < 5; ++i) s.insert(i * 10, i * 10 + 1);
   CHECK(to_vec(s) == std::vector<Range>{{20, 21}, {30, 31}, {40, 41}});
 }
+
+TEST_CASE("RangeSet remove splits straddling ranges", "[ranges]") {
+  RangeSet s;
+  s.insert(0, 10);
+  s.insert(20, 30);
+  s.insert(40, 50);
+  s.remove(5, 25);
+  CHECK(to_vec(s) == std::vector<Range>{{0, 5}, {25, 30}, {40, 50}});
+  s.remove(42, 44);
+  CHECK(to_vec(s) == std::vector<Range>{{0, 5}, {25, 30}, {40, 42}, {44, 50}});
+  s.remove(30, 40);  // only touches gaps and range ends
+  CHECK(to_vec(s) == std::vector<Range>{{0, 5}, {25, 30}, {40, 42}, {44, 50}});
+  s.remove(0, 100);
+  CHECK(s.empty());
+}

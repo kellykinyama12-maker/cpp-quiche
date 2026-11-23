@@ -35,6 +35,9 @@ add_library(cq STATIC
   src/crypto/awslc_provider.cpp
   src/crypto/awslc_signature.cpp
   src/crypto/packet_protection.cpp
+  src/stream/recv_buf.cpp
+  src/stream/send_buf.cpp
+  src/stream/stream_map.cpp
   src/tls/alert.cpp
   src/tls/messages.cpp
   src/tls/key_schedule.cpp
@@ -85,6 +88,7 @@ if(CQ_BUILD_TESTS)
     tests/test_transport_params.cpp
     tests/test_crypto_rfc.cpp
     tests/test_connection.cpp
+    tests/test_stream.cpp
     tests/test_tls_rfc8448.cpp
     tests/test_tls_handshake.cpp
   )
@@ -101,7 +105,7 @@ endif()
 # ---- Fuzzing ---------------------------------------------------------------------
 if(CQ_BUILD_FUZZ)
   set(CQ_FUZZ_TARGETS fuzz_frame fuzz_packet_header fuzz_transport_params fuzz_unprotect
-                      fuzz_tls_messages fuzz_handshake_reader)
+                      fuzz_tls_messages fuzz_handshake_reader fuzz_recv_buf)
   foreach(t IN LISTS CQ_FUZZ_TARGETS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32)
       add_executable(${t} fuzz/${t}.cpp)

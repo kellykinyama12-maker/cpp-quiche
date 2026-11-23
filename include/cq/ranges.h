@@ -26,8 +26,11 @@ class RangeSet {
   static constexpr size_t kDefaultCapacity = 512;
 
   void insert(uint64_t start, uint64_t end);
+  // Removes [start, end), splitting a range that straddles either bound.
+  void remove(uint64_t start, uint64_t end);
   // Removes every value <= `largest`.
   void remove_until(uint64_t largest);
+  void clear() noexcept { ranges_.clear(); }
   bool contains(uint64_t v) const noexcept;
 
   bool empty() const noexcept { return ranges_.empty(); }
