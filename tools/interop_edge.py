@@ -224,8 +224,11 @@ def netlog_problems(path: str, port: int):
             if p.get("quic_error") not in (None, 0, 70) and p.get("quic_wire_error") != 0x100:
                 problems.append(f"{name} {json.dumps(p)}")
         elif name in ("QUIC_SESSION_RST_STREAM_FRAME_RECEIVED", "QUIC_SESSION_STOP_SENDING_FRAME_RECEIVED"):
-            # H3_REQUEST_REJECTED follows our GOAWAY; the client retries those.
-            if p.get("ietf_error_code") != 0x10B:
+            # H3_REQUEST_REJECTED follows our GOAWAY (the client retries those);
+            # STOP_SENDING with H3_NO_ERROR ends an unread request body once
+            # the response is complete (RFC 9114 section 4.1.1).
+            code = p.get("ietf_error_code")
+            if code != 0x10B and not (code == 0x100 and name == "QUIC_SESSION_STOP_SENDING_FRAME_RECEIVED"):
                 problems.append(f"{name} {json.dumps(p)}")
         elif name == "HTTP3_UNKNOWN_FRAME_RECEIVED":
             problems.append(f"{name} {json.dumps(p)}")
