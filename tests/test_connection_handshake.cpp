@@ -351,3 +351,42 @@ TEST_CASE("Connection closes on a malformed frame in the first Initial", "[conne
   CHECK(run.server.closed());
   CHECK(run.server.send(buf, run.now).error() == Error::Done);
 }
+
+TEST_CASE("Connection drops 1-RTT packets that arrive before the client Finished", "[connection][handshake]") {
+  Run run;
+  // Get the client to complete its handshake without delivering its Finished.
+  std::vector<uint8_t> buf(1500);
+  auto deliver_server = [&] {
+    for (;;) {
+      auto n = run.server.send(buf, run.now);
+      if (!n) break;
+      run.client.process(std::vector<uint8_t>(buf.begin(), buf.begin() + *n));
+    }
+  };
+  for (auto& d : run.client.flush()) REQUIRE(run.server.recv(d, run.now));
+  deliver_server();
+  REQUIRE(run.client.tls->handshake_complete());
+
+  const std::string request = "GET /";
+  std::vector<uint8_t> frame(64);
+  Writer w(frame);
+  REQUIRE(encode_frame(w, Stream{0, 0, Bytes(reinterpret_cast<const uint8_t*>(request.data()), request.size()), true}));
+  frame.resize(w.offset());
+  run.client.app_frames = frame;
+  auto datagrams = run.client.flush();  // Initial ACK, Handshake (Finished), 1-RTT
+  REQUIRE(datagrams.size() == 3);
+
+  // 1-RTT first: dropped, not a connection error.
+  CHECK(run.server.recv(datagrams[2], run.now));
+  CHECK_FALSE(run.server.local_close_code());
+  CHECK(run.server.readable().empty());
+  REQUIRE(run.server.recv(datagrams[0], run.now));
+  REQUIRE(run.server.recv(datagrams[1], run.now));
+  CHECK(run.server.handshake_confirmed());
+
+  // The client retransmits the request; now it is processed.
+  run.client.app_frames = frame;
+  run.until([&] { return !run.server.readable().empty(); });
+  CHECK(run.server.readable() == std::vector<uint64_t>{0});
+  CHECK_FALSE(run.server.local_close_code());
+}

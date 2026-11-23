@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-7)
+## Status (sprints 1-8)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -25,9 +25,28 @@ RFC 8448 TLS 1.3 traces).
 | QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
+| UDP server and interop (sprint 8) | `apps/cq_server.cpp` | hq-interop server (Winsock/POSIX); interoperates with aioquic, including 30% packet loss |
 
-Next: a UDP server loop and interop with curl/quiche/Chrome, then Q8 HTTP/3
-(the QPACK and frame codecs can start in parallel).
+Next: Q8 HTTP/3 (frames, QPACK, control streams) on top of `cq::Connection`,
+then interop with curl, quiche and Chrome over h3.
+
+## Interop
+
+`cq_server` serves hq-interop (HTTP/0.9 over QUIC, the QUIC interop runner's
+protocol). `tools/interop_aioquic.py` runs an independent client, aioquic,
+against it: handshake, a 1 MB transfer, 20 concurrent streams, Version
+Negotiation, ChaCha20, and with `--loss` the same transfers through a proxy
+that drops that fraction of datagrams in each direction.
+
+```powershell
+python -m venv build\interop-venv
+build\interop-venv\Scripts\python.exe -m pip install aioquic
+build\interop-venv\Scripts\python.exe tools\interop_aioquic.py --server build\mingw-release\cq_server.exe --loss 0.1
+```
+
+Configure with `-DCQ_INTEROP_PYTHON=<that python>` to run it as the
+`interop_aioquic` ctest entry. `cq_server --dump DIR` writes each datagram
+that `recv` rejects to DIR.
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -81,6 +100,7 @@ Set `CQ_FUZZ_DUMP=path` to have the standalone driver write each input to
 ```
 include/cq/        public headers (no third-party includes)
 src/core|wire|crypto|tls|stream|recovery/
+apps/              cq_server (UDP hq-interop server)
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus
 tools/             dependency fetch and generators

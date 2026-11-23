@@ -151,31 +151,70 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
 
   // Check all packet boundaries and routing fields before mutating the
   // datagram. Stop before a packet whose keys TLS has not supplied yet.
+  // After the first packet, anything that is not a valid packet for this
+  // connection (zero padding after the last packet, a fixed bit of 0, another
+  // connection's CID) is ignored rather than failing the datagram (RFC 9000
+  // sections 12.2 and 17.2).
+  bool ignore_rest = false;
   while (offset < datagram.size()) {
     const Bytes remaining(datagram.data() + offset, datagram.size() - offset);
-    CQ_TRY(auto header, wire::parse_header(remaining, local_scid_.size()));
+    if (process_end != 0 && (remaining[0] & wire::kFixedBit) == 0) {
+      ignore_rest = true;
+      break;
+    }
+    auto parsed = wire::parse_header(remaining, local_scid_.size());
+    if (!parsed) {
+      if (process_end == 0) return std::unexpected(parsed.error());
+      ignore_rest = true;
+      break;
+    }
+    auto& header = *parsed;
     if (header.type == wire::PacketType::Short) {
       // A short header has no length: it runs to the end of the datagram.
-      if (header.dcid != local_scid_ || !candidate_peer_scid) return fail(Error::InvalidPacket);
+      if (header.dcid != local_scid_ || !candidate_peer_scid) {
+        if (process_end == 0) return fail(Error::InvalidPacket);
+        ignore_rest = true;
+        break;
+      }
       if (!app_recv_keys_) {
         if (process_end == 0) return fail(Error::InvalidState);
+        break;
+      }
+      // RFC 9001 section 5.7: a server must not process 1-RTT packets before
+      // the handshake completes (the client Finished may have been lost).
+      // They are dropped; the client retransmits.
+      if (tls_ && !handshake_confirmed_) {
+        if (process_end == 0) return datagram.size();
+        ignore_rest = true;
         break;
       }
       process_end = datagram.size();
       break;
     }
-    if (!packet_number_space_type(header.type)) return fail(Error::InvalidState);
-    if (header.version != version_) return fail(Error::InvalidVersion);
-    if (header.type == wire::PacketType::Initial) {
+    std::optional<Error> bad;
+    if (!packet_number_space_type(header.type)) {
+      bad = Error::InvalidState;
+    } else if (header.version != version_) {
+      bad = Error::InvalidVersion;
+    } else if (header.type == wire::PacketType::Initial) {
       // After the server's first Initial the client uses the server's CID.
-      if (saw_handshake || (header.dcid != original_dcid_ && header.dcid != local_scid_))
-        return fail(Error::InvalidPacket);
+      if (saw_handshake || (header.dcid != original_dcid_ && header.dcid != local_scid_)) bad = Error::InvalidPacket;
+    } else if (header.dcid != local_scid_ || !candidate_peer_scid) {
+      bad = Error::InvalidPacket;
+    }
+    if (!bad && candidate_peer_scid && header.scid != *candidate_peer_scid) bad = Error::InvalidPacket;
+    const size_t packet_len = header.pn_offset + static_cast<size_t>(header.length);
+    if (!bad && (packet_len == 0 || packet_len > remaining.size())) bad = Error::InvalidPacket;
+    if (bad) {
+      if (process_end == 0) return fail(*bad);
+      ignore_rest = true;
+      break;
+    }
+    if (header.type == wire::PacketType::Initial) {
       saw_initial = true;
     } else {
-      if (header.dcid != local_scid_ || !candidate_peer_scid) return fail(Error::InvalidPacket);
       saw_handshake = true;
     }
-    if (candidate_peer_scid && header.scid != *candidate_peer_scid) return fail(Error::InvalidPacket);
     if (!candidate_peer_scid) candidate_peer_scid = header.scid;
 
     if (header.type == wire::PacketType::Handshake && !handshake_discarded_ && !handshake_recv_keys_) {
@@ -183,8 +222,6 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
       break;
     }
 
-    const size_t packet_len = header.pn_offset + static_cast<size_t>(header.length);
-    if (packet_len == 0 || packet_len > remaining.size()) return fail(Error::InvalidPacket);
     offset += packet_len;
     process_end = offset;
   }
@@ -224,7 +261,7 @@ Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size,
     // coalesced behind the client Finished sees the completed handshake.
     CQ_CHECK(drive_tls(now));
   }
-  return process_end;
+  return ignore_rest ? datagram.size() : process_end;
 }
 
 Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNumberSpace& space,

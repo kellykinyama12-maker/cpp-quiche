@@ -277,3 +277,35 @@ TEST_CASE("Connection records peer ACKs without scheduling an ACK in response") 
   CHECK_FALSE(conn->initial_space().ack_pending);
   CHECK(conn->send_acknowledgements(server_ack).error() == Error::Done);
 }
+
+TEST_CASE("Connection ignores zero padding after the last packet in a datagram") {
+  // aioquic pads Initial datagrams to 1200 bytes with zeros after the packet
+  // rather than with PADDING frames. A fixed bit of 0 is not a packet
+  // (RFC 9000 section 17.2) and the rest of the datagram is ignored.
+  const auto odcid = hex("8394c8f03e515708");
+  auto conn = Connection::server(kVersion1, odcid, hex("a1a2a3a4"));
+  REQUIRE(conn);
+  auto keys = derive_initial_keys(kVersion1, odcid, false);
+  REQUIRE(keys);
+  const auto plaintext = hex("01000000");
+  Header header;
+  header.type = PacketType::Initial;
+  header.version = kVersion1;
+  header.dcid = *ConnectionId::from(odcid);
+  header.scid = *ConnectionId::from(hex("c1c2"));
+  header.pkt_num_len = 1;
+  std::vector<uint8_t> dgram(1200, 0);
+  Writer writer(dgram);
+  REQUIRE(write_header(writer, header));
+  REQUIRE(writer.varint(1 + plaintext.size() + kTagLen));
+  REQUIRE(encode_pkt_num(writer, 0, 1));
+  const size_t header_len = writer.offset();
+  REQUIRE(writer.bytes(plaintext));
+  REQUIRE(protect_packet(dgram, header_len, 1, 0, plaintext.size(), keys->seal.packet, keys->seal.hp));
+
+  auto consumed = conn->recv(dgram, Instant{});
+  REQUIRE(consumed);
+  CHECK(*consumed == dgram.size());
+  CHECK(conn->initial_space().received_packets.contains(0));
+  CHECK(conn->initial_space().ack_pending);
+}

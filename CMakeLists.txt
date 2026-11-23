@@ -72,6 +72,15 @@ function(cq_static_runtime target)
   endif()
 endfunction()
 
+# ---- Tools ---------------------------------------------------------------------------
+add_executable(cq_server apps/cq_server.cpp)
+target_link_libraries(cq_server PRIVATE cq)
+if(WIN32)
+  target_link_libraries(cq_server PRIVATE ws2_32)
+endif()
+target_compile_options(cq_server PRIVATE ${CQ_WARNINGS})
+cq_static_runtime(cq_server)
+
 # ---- Tests ---------------------------------------------------------------------
 if(CQ_BUILD_TESTS)
   enable_testing()
@@ -104,6 +113,15 @@ if(CQ_BUILD_TESTS)
   list(APPEND CMAKE_MODULE_PATH "${CQ_CATCH2_DIR}/extras")
   include(Catch)
   catch_discover_tests(cq_tests)
+
+  # Interop against aioquic, an independent QUIC stack: set CQ_INTEROP_PYTHON
+  # to a Python with `pip install aioquic`.
+  set(CQ_INTEROP_PYTHON "" CACHE FILEPATH "Python interpreter with aioquic for the interop test")
+  if(CQ_INTEROP_PYTHON)
+    add_test(NAME interop_aioquic
+             COMMAND "${CQ_INTEROP_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/interop_aioquic.py"
+                     --server $<TARGET_FILE:cq_server> --loss 0.1)
+  endif()
 endif()
 
 # ---- Fuzzing ---------------------------------------------------------------------

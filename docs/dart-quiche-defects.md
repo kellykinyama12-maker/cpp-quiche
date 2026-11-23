@@ -29,6 +29,7 @@ Intentional behavior differences that are not defects are listed in
 | D17 | Low | Connection | The anti-amplification check can be overrun by one datagram |
 | D18 | Medium | Connection | Connection-ID transport parameters are never validated |
 | D19 | Medium | Connection | Initial keys are discarded late, Handshake keys never, and recovery is not told |
+| D20 | Medium | Connection | The server processes 1-RTT packets before the client Finished is verified |
 
 ## D1. ServerHello random comes from the clock
 
@@ -465,6 +466,29 @@ Handshake state on confirmation, and call `onPktNumSpaceDiscarded` each time.
 **cpp-quiche:** `discard_initial` runs on the first Handshake packet and
 `discard_handshake` at confirmation; both call
 `Recovery::discard_space`, and later packets for those spaces are dropped.
+
+## D20. 1-RTT packets processed before the client Finished
+
+**Location:** `lib/src/connection.dart`, `recv`, lines 668-700: a packet is
+decrypted whenever `spaces.crypto(epoch).cryptoOpen` is set. The server
+installs 1-RTT keys when it builds its own Finished (`tls_driver.dart`
+lines 215-228, after the placeholder keys of D8), before the client Finished
+arrives, and nothing checks that the handshake is complete.
+
+**Impact:** RFC 9001 section 5.7 says a server MUST NOT process 1-RTT packets
+before the handshake completes: until the client Finished is verified the
+server has no proof that the client holds the handshake keys or saw the same
+transcript. Dart acts on STREAM data from such a client, for example
+starting an HTTP/3 request. In cpp-quiche the same mistake surfaced in
+interop under 30% loss: with the client Finished lost, aioquic's 1-RTT
+request arrived first and was rejected.
+
+**Suggested fix:** buffer or drop 1-RTT packets on the server until the
+handshake completes.
+
+**cpp-quiche:** the server drops 1-RTT packets until the handshake completes;
+the client retransmits them. Covered by the "1-RTT packets that arrive
+before the client Finished" test.
 
 ## Related plan items
 
