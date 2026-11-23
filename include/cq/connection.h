@@ -11,6 +11,7 @@
 
 #include "cq/crypto/packet_protection.h"
 #include "cq/ranges.h"
+#include "cq/recovery/recovery.h"
 #include "cq/stream/flow_control.h"
 #include "cq/stream/stream_map.h"
 #include "cq/time.h"
@@ -36,9 +37,9 @@ struct PacketNumberSpace {
 };
 
 // Server-side connection. Covers Initial/Handshake packet handling, 1-RTT
-// packets with streams and flow control, and acknowledgements. Loss
-// detection and congestion control (Q6) drive on_packet_lost(); 0-RTT,
-// Retry, key update, migration and client connections are not implemented.
+// packets with streams and flow control, acknowledgements, loss detection and
+// NewReno congestion control (RFC 9002). 0-RTT, Retry, key update, migration
+// and client connections are not implemented.
 class Connection {
  public:
   static Result<Connection> server(uint32_t version, Bytes original_dcid, Bytes local_scid,
@@ -64,7 +65,12 @@ class Connection {
   // and returns the number of bytes consumed. Processing stops before a
   // packet whose keys are not installed yet, so a preceding packet can be
   // consumed and the remainder retried after installing them.
-  Result<size_t> recv(MutBytes datagram);
+  Result<size_t> recv(MutBytes datagram, Instant now);
+
+  // Loss-detection timer (RFC 9002 section 6): when it expires, call
+  // on_timeout() and then send(). nullopt when no timer is armed.
+  std::optional<Instant> next_timeout() const noexcept { return recovery_.loss_detection_timer(); }
+  void on_timeout(Instant now);
 
   // Writes one datagram: pending Initial/Handshake ACKs, then a 1-RTT packet
   // with ACK, control and STREAM frames. Error::Done when nothing is pending.
@@ -87,10 +93,6 @@ class Connection {
   std::vector<uint64_t> readable() const { return streams_.readable(); }
   std::vector<uint64_t> writable() const { return streams_.writable(); }
 
-  // Loss-detection hook (Q6): requeues the stream data and control frames of
-  // a lost 1-RTT packet.
-  void on_packet_lost(uint64_t packet_number);
-
   std::optional<CryptoData> take_crypto();
   const PacketNumberSpace& initial_space() const noexcept { return initial_space_; }
   const PacketNumberSpace& handshake_space() const noexcept { return handshake_space_; }
@@ -100,6 +102,7 @@ class Connection {
   uint64_t rx_data() const noexcept { return rx_data_; }
   uint64_t tx_data() const noexcept { return tx_data_; }
   size_t sent_packets_in_flight() const noexcept { return sent_.size(); }
+  const recovery::Recovery& recovery() const noexcept { return recovery_; }
   bool closed() const noexcept { return closed_; }
 
  private:
@@ -126,9 +129,14 @@ class Connection {
 
   Status process_packet(MutBytes packet, wire::Header header, PacketNumberSpace& space,
                         const crypto::DirectionalKeys& keys, EncryptionLevel level);
-  Status process_application_packet(MutBytes packet, wire::Header header);
-  Status on_frame(const wire::Frame& frame);
-  Status on_application_ack(const wire::Ack& ack);
+  Status process_application_packet(MutBytes packet, wire::Header header, Instant now);
+  Status on_frame(const wire::Frame& frame, Instant now);
+  Status on_application_ack(const wire::Ack& ack, Instant now);
+  // Requeues what a lost 1-RTT packet carried and drops its record.
+  void on_packet_lost(uint64_t packet_number);
+  // PTO probe: resends a packet's stream data but keeps its record, since
+  // the original may still be acknowledged.
+  void requeue_stream_data(const SentPacket& packet);
   Status queue_crypto(EncryptionLevel level, const wire::Crypto& frame);
   Status charge_rx(uint64_t grown);
   // The stream a peer frame refers to; nullptr for a collected stream, whose
@@ -170,6 +178,7 @@ class Connection {
   std::optional<uint64_t> data_blocked_at_;
   std::map<uint64_t, SentPacket> sent_;
   std::deque<std::array<uint8_t, 8>> path_responses_;
+  recovery::Recovery recovery_{kMaxDatagramSize};
   bool max_data_pending_ = false;
   bool max_streams_bidi_pending_ = false;
   bool max_streams_uni_pending_ = false;

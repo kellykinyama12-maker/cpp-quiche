@@ -38,6 +38,7 @@ add_library(cq STATIC
   src/stream/recv_buf.cpp
   src/stream/send_buf.cpp
   src/stream/stream_map.cpp
+  src/recovery/recovery.cpp
   src/tls/alert.cpp
   src/tls/messages.cpp
   src/tls/key_schedule.cpp
@@ -90,6 +91,7 @@ if(CQ_BUILD_TESTS)
     tests/test_connection.cpp
     tests/test_connection_streams.cpp
     tests/test_stream.cpp
+    tests/test_recovery.cpp
     tests/test_tls_rfc8448.cpp
     tests/test_tls_handshake.cpp
   )

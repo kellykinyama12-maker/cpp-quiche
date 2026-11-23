@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-5)
+## Status (sprints 1-6)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -24,10 +24,10 @@ RFC 8448 TLS 1.3 traces).
 | CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
 | QUIC connection (sprints 3, 5) | `cq/connection.h` | Server-side: Initial/Handshake receive, coalesced packets, CRYPTO delivery, ACKs; 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
+| Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
 
-Next: Q6 loss detection and congestion control (driving
-`Connection::on_packet_lost`), TLS-to-connection wiring for an end-to-end
-handshake, then Q8 HTTP/3.
+Next: wire `TlsServer` into `cq::Connection` for an end-to-end handshake
+(CRYPTO send and retransmission in Initial/Handshake), then Q8 HTTP/3.
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -77,7 +77,7 @@ build\mingw-release\fuzz_unprotect.exe --iterations=1000000 --seed=42 fuzz\corpu
 
 ```
 include/cq/        public headers (no third-party includes)
-src/core|wire|crypto|tls|stream/
+src/core|wire|crypto|tls|stream|recovery/
 tests/             Catch2 tests and RFC vectors
 fuzz/              fuzz targets, standalone driver, seed corpus
 tools/             dependency fetch and generators

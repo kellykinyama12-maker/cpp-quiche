@@ -66,6 +66,7 @@ Status Connection::install_handshake_secrets(crypto::Algorithm algorithm, Bytes 
   CQ_TRY(auto send_keys, keys_from_secret(algorithm, version_, server_secret));
   handshake_recv_keys_.emplace(std::move(recv_keys));
   handshake_send_keys_.emplace(std::move(send_keys));
+  recovery_.set_handshake_status(true, handshake_confirmed_);
   return {};
 }
 
@@ -87,17 +88,19 @@ void Connection::set_peer_transport_params(const wire::TransportParams& params) 
   peer_max_data_ = std::max(peer_max_data_, params.initial_max_data);
   streams_.update_peer_max_streams_bidi(params.initial_max_streams_bidi);
   streams_.update_peer_max_streams_uni(params.initial_max_streams_uni);
+  recovery_.set_max_ack_delay(std::chrono::milliseconds(std::min<uint64_t>(params.max_ack_delay, 1 << 14)));
 }
 
 void Connection::confirm_handshake() noexcept {
   if (handshake_confirmed_) return;
   handshake_confirmed_ = true;
   handshake_done_pending_ = true;
+  recovery_.set_handshake_status(handshake_recv_keys_.has_value(), true);
 }
 
 // ---- Receive ----------------------------------------------------------------------
 
-Result<size_t> Connection::recv(MutBytes datagram) {
+Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
   if (datagram.empty()) return fail(Error::InvalidPacket);
 
   size_t process_end = 0;
@@ -152,7 +155,7 @@ Result<size_t> Connection::recv(MutBytes datagram) {
     MutBytes remaining(datagram.data() + offset, process_end - offset);
     CQ_TRY(auto header, wire::parse_header(Bytes(remaining.data(), remaining.size()), local_scid_.size()));
     if (header.type == wire::PacketType::Short) {
-      CQ_CHECK(process_application_packet(remaining, std::move(header)));
+      CQ_CHECK(process_application_packet(remaining, std::move(header), now));
       offset = process_end;
       break;
     }
@@ -230,7 +233,7 @@ Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNu
   return {};
 }
 
-Status Connection::process_application_packet(MutBytes packet, wire::Header header) {
+Status Connection::process_application_packet(MutBytes packet, wire::Header header, Instant now) {
   PacketNumberSpace& space = application_space_;
   const uint64_t largest = space.received_packets.largest().value_or(0);
   CQ_CHECK(crypto::unprotect_header(packet, header, app_recv_keys_->hp, largest));
@@ -247,7 +250,7 @@ Status Connection::process_application_packet(MutBytes packet, wire::Header head
   while (reader.remaining() != 0) {
     CQ_TRY(auto frame, wire::parse_frame(reader, wire::PacketType::Short));
     ack_eliciting = ack_eliciting || wire::is_ack_eliciting(frame);
-    CQ_CHECK(on_frame(frame));
+    CQ_CHECK(on_frame(frame, now));
   }
   space.received_packets.insert(header.pkt_num, header.pkt_num + 1);
   space.ack_pending = space.ack_pending || ack_eliciting;
@@ -305,7 +308,7 @@ void Connection::maybe_collect(stream::Stream& s) {
   streams_.collect(id);
 }
 
-Status Connection::on_frame(const wire::Frame& frame) {
+Status Connection::on_frame(const wire::Frame& frame, Instant now) {
   if (const auto* f = std::get_if<wire::Stream>(&frame)) {
     CQ_TRY(stream::Stream* s, peer_stream(f->stream_id, true));
     if (!s) return {};
@@ -316,7 +319,7 @@ Status Connection::on_frame(const wire::Frame& frame) {
     update_stream_sets(*s);
     maybe_collect(*s);
   } else if (const auto* a = std::get_if<wire::Ack>(&frame)) {
-    CQ_CHECK(on_application_ack(*a));
+    CQ_CHECK(on_application_ack(*a, now));
   } else if (const auto* r = std::get_if<wire::ResetStream>(&frame)) {
     CQ_TRY(stream::Stream* s, peer_stream(r->stream_id, true));
     if (!s) return {};
@@ -365,7 +368,7 @@ Status Connection::on_frame(const wire::Frame& frame) {
   return {};
 }
 
-Status Connection::on_application_ack(const wire::Ack& ack) {
+Status Connection::on_application_ack(const wire::Ack& ack, Instant now) {
   PacketNumberSpace& space = application_space_;
   if (space.next_send_packet_number == 0 || ack.largest >= space.next_send_packet_number)
     return fail(Error::InvalidFrame);
@@ -376,18 +379,35 @@ Status Connection::on_application_ack(const wire::Ack& ack) {
   // The range count is bounded by the frame size, so nothing is evicted.
   RangeSet acked(SIZE_MAX);
   CQ_CHECK(ack.ranges(acked));
-  for (const Range& r : acked) {
-    for (auto it = sent_.lower_bound(r.start); it != sent_.end() && it->first < r.end;) {
-      for (const SentStreamChunk& c : it->second.streams) {
-        if (stream::Stream* s = streams_.get(c.id)) {
-          s->send.ack(c.offset, c.len, c.fin);
-          maybe_collect(*s);
-        }
+  // ACK Delay is in units of 2^ack_delay_exponent microseconds (RFC 9000
+  // section 19.3; dart_quiche uses the raw value, D15).
+  const uint64_t exponent = peer_tp_ ? std::min<uint64_t>(peer_tp_->ack_delay_exponent, 20) : 3;
+  const uint64_t delay_units = std::min<uint64_t>(ack.ack_delay, uint64_t{1} << 40);
+  const Duration ack_delay = std::chrono::microseconds(delay_units << exponent);
+
+  const recovery::AckOutcome outcome = recovery_.on_ack_received(recovery::Space::Application, acked, ack_delay, now);
+  for (uint64_t pn : outcome.acked) {
+    auto it = sent_.find(pn);
+    if (it == sent_.end()) continue;
+    for (const SentStreamChunk& c : it->second.streams) {
+      if (stream::Stream* s = streams_.get(c.id)) {
+        s->send.ack(c.offset, c.len, c.fin);
+        maybe_collect(*s);
       }
-      it = sent_.erase(it);
+    }
+    sent_.erase(it);
+  }
+  for (uint64_t pn : outcome.lost) on_packet_lost(pn);
+  return {};
+}
+
+void Connection::requeue_stream_data(const SentPacket& p) {
+  for (const SentStreamChunk& c : p.streams) {
+    if (stream::Stream* s = streams_.get(c.id)) {
+      s->send.retransmit(c.offset, c.len, c.fin);
+      streams_.set_flushable(*s, s->is_flushable());
     }
   }
-  return {};
 }
 
 void Connection::on_packet_lost(uint64_t packet_number) {
@@ -395,12 +415,7 @@ void Connection::on_packet_lost(uint64_t packet_number) {
   if (it == sent_.end()) return;
   SentPacket p = std::move(it->second);
   sent_.erase(it);
-  for (const SentStreamChunk& c : p.streams) {
-    if (stream::Stream* s = streams_.get(c.id)) {
-      s->send.retransmit(c.offset, c.len, c.fin);
-      streams_.set_flushable(*s, s->is_flushable());
-    }
-  }
+  requeue_stream_data(p);
   if (p.handshake_done) handshake_done_pending_ = true;
   if (p.max_data) max_data_pending_ = true;
   if (p.max_streams_bidi) max_streams_bidi_pending_ = true;
@@ -411,6 +426,15 @@ void Connection::on_packet_lost(uint64_t packet_number) {
   for (const auto& [id, code_and_size] : p.resets) streams_.set_reset(id, code_and_size);
   for (const auto& [id, code] : p.stops) {
     if (streams_.get(id)) streams_.set_stopped(id, code);
+  }
+}
+
+void Connection::on_timeout(Instant now) {
+  const auto outcome = recovery_.on_timeout(now);
+  if (!outcome || outcome->space != recovery::Space::Application) return;
+  for (uint64_t pn : outcome->lost) on_packet_lost(pn);
+  for (uint64_t pn : outcome->probes) {
+    if (auto it = sent_.find(pn); it != sent_.end()) requeue_stream_data(it->second);
   }
 }
 
@@ -550,6 +574,20 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
   const size_t header_len = 1 + peer_scid_->size() + pn_len;
   if (out.size() < header_len + 4 + crypto::kTagLen) return fail(Error::BufferTooShort);
 
+  // Congestion control (RFC 9002 section 7; dart_quiche never consults the
+  // window, D14). ACK-only packets are not limited; a probe is always allowed.
+  const bool probing = recovery_.probes(recovery::Space::Application) != 0;
+  bool ack_only = false;
+  if (const uint64_t avail = recovery_.cwnd_available(); avail < out.size()) {
+    constexpr size_t kMinUsefulPayload = 32;
+    if (avail >= header_len + crypto::kTagLen + kMinUsefulPayload) {
+      out = out.first(static_cast<size_t>(avail));
+    } else {
+      ack_only = true;
+    }
+  }
+  if (ack_only && !space.ack_pending) return fail(Error::Done);
+
   wire::Header header;
   header.type = wire::PacketType::Short;
   header.dcid = *peer_scid_;
@@ -566,9 +604,10 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
     CQ_CHECK(wire::encode_ack(w, space.received_packets, 0));
     ack_written = true;
   }
-  // Every frame below is ack-eliciting.
+  // Every frame below is ack-eliciting, so none is sent when the congestion
+  // window only leaves room for an ACK.
   auto put = [&](const wire::Frame& f) -> bool {
-    if (wire::wire_len(f) > w.remaining() || !wire::encode_frame(w, f)) return false;
+    if (ack_only || wire::wire_len(f) > w.remaining() || !wire::encode_frame(w, f)) return false;
     ack_eliciting = true;
     return true;
   };
@@ -637,7 +676,9 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
   }
 
   bool conn_blocked = false;
-  while (const auto id = streams_.peek_flushable()) {
+  while (!ack_only) {
+    const auto id = streams_.peek_flushable();
+    if (!id) break;
     stream::Stream* s = streams_.get(*id);
     if (!s->is_flushable()) {
       streams_.set_flushable(*s, false);
@@ -674,6 +715,8 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
   if (conn_blocked && data_blocked_at_ != peer_max_data_ && put(wire::DataBlocked{peer_max_data_})) {
     data_blocked_at_ = peer_max_data_;
   }
+  // A PTO probe must be ack-eliciting (RFC 9002 section 6.2.4).
+  if (probing && !ack_eliciting) put(wire::Ping{});
 
   size_t payload_len = w.offset() - header_len;
   if (payload_len == 0) return fail(Error::Done);
@@ -685,7 +728,11 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
   CQ_TRY(const size_t written, crypto::protect_packet(out, header_len, pn_len, pn, payload_len,
                                                        app_send_keys_->packet, app_send_keys_->hp));
   if (ack_written) space.ack_pending = false;
-  if (ack_eliciting) sent_.emplace(pn, std::move(sent));
+  if (ack_eliciting) {
+    recovery_.on_packet_sent(recovery::Space::Application, pn, written, !sent.streams.empty(), now);
+    if (probing) recovery_.on_probe_sent(recovery::Space::Application);
+    sent_.emplace(pn, std::move(sent));
+  }
   ++space.next_send_packet_number;
   return written;
 }

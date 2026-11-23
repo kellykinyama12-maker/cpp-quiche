@@ -23,6 +23,9 @@ Intentional behavior differences that are not defects are listed in
 | D11 | Medium | Connection | Retransmitted bytes are charged against the connection send credit again |
 | D12 | Medium | Streams | A FIN-only write on an idle or fully acknowledged stream is never sent |
 | D13 | Low | Connection | The stream scheduler sorts every stream per packet and ignores priorities |
+| D14 | High | Recovery | The congestion window is computed but never limits sending |
+| D15 | Medium | Recovery | ACK Delay is used raw, ignoring `ack_delay_exponent` |
+| D16 | Low | Recovery | RTT and loss timers use the wall clock (`DateTime.now()`) |
 
 ## D1. ServerHello random comes from the clock
 
@@ -312,6 +315,78 @@ including idle ones. HTTP/3 priorities (RFC 9218) have no effect.
 ordered by urgency, then non-incremental streams by ID, then incremental
 streams round-robin (`rotate_flushable` moves a stream behind its peers
 after its turn).
+
+## D14. Congestion window never limits sending
+
+**Location:** `lib/src/connection.dart`, `send` and the packet builder
+(lines 1100-1480). `LegacyRecovery.cwndAvailable()` (`legacy_recovery.dart`
+line 453) is only called from `path.dart` line 240 to decide whether a PMTU
+probe fits.
+
+The connection registers every packet with `recovery.onPacketSent` and feeds
+ACKs to `recovery.onAckReceived`, so Reno computes a window, but `send` never
+compares bytes in flight with it. The only throttle is the optional token
+bucket pacer, which defaults to an unlimited rate (lines 373-382).
+
+**Impact:** RFC 9002 section 7 requires that a sender not exceed the
+congestion window. The Dart server sends as fast as flow control allows,
+whatever the loss rate: on a congested path it keeps filling queues, and
+losses only cause more retransmissions. This is also unfair to other flows.
+
+**Suggested fix:** in `send`, stop adding ack-eliciting frames once
+`recovery.bytesInFlight() + packet size > cwnd`, except for PTO probes, and
+keep sending ACK-only packets.
+
+**cpp-quiche:** `Connection::write_application` limits each packet to
+`Recovery::cwnd_available()`; when that leaves no useful room it sends
+ACK-only packets. Probes are always allowed. Covered by the "no more than the
+congestion window allows (D14)" test.
+
+## D15. ACK Delay used without the exponent
+
+**Location:** `lib/src/connection.dart` line 2438:
+
+```dart
+recovery.onAckReceived(
+  peerSentAckRanges: ack.ranges,
+  ackDelayUs: ack.ackDelay,
+```
+
+`ack.ackDelay` is the raw varint from the frame (`frame.dart` line 984).
+RFC 9000 section 19.3 defines it in units of 2^`ack_delay_exponent`
+microseconds; the exponent defaults to 3 and is parsed into
+`TransportParams.ackDelayExponent`, but never applied.
+
+**Impact:** with the default exponent the peer's ACK delay is read 8 times
+too small, so RTT samples are not adjusted for it (RFC 9002 section 5.3).
+Smoothed RTT and the PTO come out high by up to the peer's ACK delay,
+typically up to 25 ms.
+
+**Suggested fix:** pass `ack.ackDelay << peerParams.ackDelayExponent`.
+
+**cpp-quiche:** `on_application_ack` scales by the peer's exponent (capped at
+20). Covered by the "scales ACK Delay (D15)" test.
+
+## D16. Recovery runs on the wall clock
+
+**Location:** `lib/src/connection.dart`, every recovery call site (for example
+lines 1465-1478 and 2436-2442), and `rtt.dart` / `legacy_recovery.dart`,
+which take `DateTime` values.
+
+`DateTime.now()` is the wall clock. It can jump forwards or backwards when
+the system time is adjusted (NTP steps, manual changes, VM resume).
+
+**Impact:** a backward jump produces zero or negative RTT samples (clamped
+by `_satSub`) and delays loss detection; a forward jump fires every PTO and
+loss timer at once and declares in-flight packets lost. Tests cannot inject
+time, which is the testability issue already noted in doc 24.
+
+**Suggested fix:** use `Stopwatch` or another monotonic source, passed in as a
+`now` parameter.
+
+**cpp-quiche:** all times are `std::chrono::steady_clock::time_point` values
+passed in by the caller (`recv`, `send`, `on_timeout`), so tests drive time
+explicitly.
 
 ## Related plan items
 

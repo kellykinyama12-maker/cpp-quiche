@@ -136,7 +136,7 @@ TEST_CASE("Connection splits coalesced Initial and Handshake packets and returns
   std::vector<uint8_t> datagram(client_initial);
   datagram.insert(datagram.end(), second_initial.begin(), second_initial.end());
   datagram.insert(datagram.end(), handshake.begin(), handshake.end());
-  auto consumed = conn->recv(datagram);
+  auto consumed = conn->recv(datagram, Instant{});
   REQUIRE(consumed);
   CHECK(*consumed == datagram.size());
 
@@ -205,7 +205,7 @@ TEST_CASE("Connection stops before unavailable coalesced Handshake keys") {
 
   std::vector<uint8_t> datagram(client_initial);
   datagram.insert(datagram.end(), handshake.begin(), handshake.end());
-  auto consumed = conn->recv(datagram);
+  auto consumed = conn->recv(datagram, Instant{});
   REQUIRE(consumed);
   CHECK(*consumed == client_initial.size());
   CHECK(conn->initial_space().ack_pending);
@@ -213,7 +213,7 @@ TEST_CASE("Connection stops before unavailable coalesced Handshake keys") {
 
   REQUIRE(conn->install_handshake_secrets(Algorithm::Aes128Gcm, client_secret, server_secret));
   auto remainder = MutBytes(datagram.data() + *consumed, datagram.size() - *consumed);
-  auto consumed_handshake = conn->recv(remainder);
+  auto consumed_handshake = conn->recv(remainder, Instant{});
   REQUIRE(consumed_handshake);
   CHECK(*consumed_handshake == remainder.size());
   CHECK(conn->handshake_space().received_packets.contains(0));
@@ -243,7 +243,7 @@ TEST_CASE("Connection validates Initial datagram size and Handshake secret lengt
   auto packet_len = protect_packet(packet, header_len, 1, 0, plaintext.size(), keys->seal.packet, keys->seal.hp);
   REQUIRE(packet_len);
   packet.resize(*packet_len);
-  CHECK(conn->recv(packet).error() == Error::InvalidPacket);
+  CHECK(conn->recv(packet, Instant{}).error() == Error::InvalidPacket);
 
   const std::array<uint8_t, 31> short_secret{};
   const std::array<uint8_t, 32> valid_secret{};
@@ -259,7 +259,7 @@ TEST_CASE("Connection records peer ACKs without scheduling an ACK in response") 
   auto client_initial = hex(test::rfc::v1_client_protected);
   auto client_keys = derive_initial_keys(kVersion1, odcid, false);
   REQUIRE(client_keys);
-  REQUIRE(conn->recv(client_initial));
+  REQUIRE(conn->recv(client_initial, Instant{}));
 
   std::array<uint8_t, 256> server_ack{};
   REQUIRE(conn->send_acknowledgements(server_ack));
@@ -271,7 +271,7 @@ TEST_CASE("Connection records peer ACKs without scheduling an ACK in response") 
   Writer ack_writer(ack_frame);
   REQUIRE(encode_ack(ack_writer, acknowledged, 0));
   auto peer_ack = protected_initial(odcid, {}, 7, ack_writer.written(), client_keys->seal, true);
-  REQUIRE(conn->recv(peer_ack));
+  REQUIRE(conn->recv(peer_ack, Instant{}));
   CHECK(conn->initial_space().has_largest_acked);
   CHECK(conn->initial_space().largest_acked == 0);
   CHECK_FALSE(conn->initial_space().ack_pending);

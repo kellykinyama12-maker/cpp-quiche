@@ -1,10 +1,13 @@
 // Fuzzes 1-RTT frame handling in an established server connection. The input
 // is a sequence of packets, each `len: u8` followed by that many plaintext
 // frame bytes, protected with the client's 1-RTT keys. After each packet the
-// target reads every readable stream, writes to it, reports the oldest
-// in-flight packet lost every few rounds, and drains send(). Invariants:
-// connection-level flow control holds and every datagram fits the limit.
+// target reads every readable stream, writes to it, advances the clock 20 ms
+// per packet, fires the loss timer every few rounds, and drains send().
+// Invariants: connection-level flow control holds, every datagram fits the
+// limit, and bytes in flight stay within the congestion window except probes.
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
@@ -50,7 +53,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   auto conn = Connection::server(kVersion1, kOdcid, kScid, params());
   if (!conn) bug();
   auto initial = unhex(test::rfc::v1_client_protected);
-  if (!conn->recv(initial)) bug();
+  Instant now{};
+  if (!conn->recv(initial, now)) bug();
   if (!conn->install_application_secrets(Algorithm::Aes128Gcm, kClient, kServer)) bug();
   conn->set_peer_transport_params(params());
   auto material = derive_key_material(Algorithm::Aes128Gcm, kVersion1, kClient);
@@ -83,21 +87,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     pkt.resize(*n);
     ++pn;
     // Errors are connection errors; after one the connection is unusable.
-    if (!conn->recv(pkt)) return 0;
+    now += std::chrono::milliseconds(20);
+    if (!conn->recv(pkt, now)) return 0;
     if (conn->rx_data() > 4000 + 4000) bug();
 
     for (uint64_t id : conn->readable()) {
       (void)conn->stream_recv(id, read_buf);
       (void)conn->stream_send(id, Bytes(read_buf.data(), 100), (pn & 1) != 0);
     }
-    if (pn % 3 == 0) conn->on_packet_lost(conn->application_space().next_send_packet_number - 1);
+    if (pn % 3 == 0) {
+      if (const auto t = conn->next_timeout()) {
+        now = std::max(now, *t);
+        conn->on_timeout(now);
+      }
+    }
     for (int k = 0; k < 8; ++k) {
-      auto sent = conn->send(out, Instant{});
+      auto sent = conn->send(out, now);
       if (!sent) {
         if (sent.error() != Error::Done) bug();
         break;
       }
       if (*sent > 1200) bug();
+      const auto& rec = conn->recovery();
+      if (rec.probes(recovery::Space::Application) == 0 && rec.bytes_in_flight() > rec.cwnd() + 1200) bug();
     }
   }
   return 0;

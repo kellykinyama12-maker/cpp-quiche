@@ -79,10 +79,27 @@ packets, then 1-RTT packets with streams and flow control.
 | Datagram size | Up to `maxSendUdpPayload` (1500) with PMTU discovery | 1200 bytes, or less if the peer's `max_udp_payload_size` is lower | No PMTU discovery yet |
 | 1-RTT frame errors | Exceptions | Frames are applied as parsed; any error is a connection error | Error recovery is not needed after a fatal error |
 
-Initial datagrams below 1200 bytes are rejected. Not implemented yet: loss
-detection and congestion control (Q6; `on_packet_lost` is the hook, and the
-sent-packet map is unbounded until then), key update, 0-RTT, Retry,
-anti-amplification, migration, idle timeout and client connections.
+Initial datagrams below 1200 bytes are rejected. Not implemented yet: key
+update, 0-RTT, Retry, anti-amplification, migration, idle timeout and client
+connections. Lost CRYPTO data is not retransmitted because the server's
+Initial and Handshake packets are still ACK-only; that lands with TLS wiring.
+
+## Recovery and congestion control (`cq/recovery/`, Q6)
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| Congestion window | Computed, never enforced (D14) | Each 1-RTT packet is limited to `cwnd_available()`; ACK-only when full; probes exempt | RFC 9002 section 7 |
+| ACK Delay | Raw field value (D15) | Scaled by the peer's `ack_delay_exponent` | RFC 9000 section 19.3 |
+| Clock | `DateTime.now()` (D16) | Caller-supplied `steady_clock` times | Monotonic, testable |
+| Application PTO | Armed once 1-RTT keys exist | Armed only after the handshake is confirmed | RFC 9002 section 6.2.1 |
+| Anti-deadlock PTO with nothing in flight | When the peer has not verified our address | Never (server only; the client always validates the server) | RFC 9002 section 6.2.2.1 |
+| Slow-start growth | `maxDatagramSize` per acknowledged packet | Bytes acknowledged | RFC 9002 section 7.3.1 |
+| App-limited | `bytesInFlight + sent < cwnd` after each packet | Less than one datagram of room left counts as window-limited | A burst ending a few bytes short of the window still grows it |
+| Tracked packets | All packets, including ACK-only, kept until an RTT after ack/loss | Ack-eliciting packets only, dropped when acked or lost | No spurious-loss detection yet |
+| Spurious-loss adaptation | Packet threshold up to 20, time threshold 5/4 on reordering | Fixed 3 packets and 9/8 RTT | Not ported yet |
+| min_rtt | Windowed minimum over 300 s | Minimum over the connection | Allowed by RFC 9002 section 5.2 |
+| Congestion controllers | Reno, CUBIC, HyStart++, PRR, BBR2, pacer | NewReno only | CUBIC, pacing and BBR are later work |
+| Persistent congestion | Not implemented | Not implemented | RFC 9002 section 7.6, both pending |
 
 ## Streams and flow control (`cq/stream/`, Q5)
 
@@ -103,5 +120,5 @@ anti-amplification, migration, idle timeout and client connections.
 
 ## Not yet ported
 
-The rest of the connection state machine (see above), recovery, congestion
-control, path validation, HTTP/3, and QPACK. See doc 24 phases Q6-Q10.
+The rest of the connection state machine (see above), CUBIC/BBR and pacing,
+path validation, HTTP/3, and QPACK. See doc 24 phases Q7-Q10.

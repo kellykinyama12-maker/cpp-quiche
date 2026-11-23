@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <vector>
 
@@ -82,6 +83,7 @@ struct Peer {
   DirectionalKeys open = keys_for(kServerSecret);
   uint64_t next_pn = 0;
   uint64_t largest_rx = 0;
+  Instant now{};
 
   Result<size_t> deliver(const std::vector<uint8_t>& plaintext) {
     Header header;
@@ -100,11 +102,11 @@ struct Peer {
     auto len = protect_packet(pkt, header_len, 2, pn, payload_len, seal.packet, seal.hp);
     REQUIRE(len);
     pkt.resize(*len);
-    return conn.recv(pkt);
+    return conn.recv(pkt, now);
   }
 
   // The 1-RTT packet of the next datagram, or nullopt when nothing is pending.
-  std::optional<ServerPacket> pull(Instant now = {}) {
+  std::optional<ServerPacket> pull() {
     std::vector<uint8_t> buf(1500);
     auto n = conn.send(buf, now);
     if (!n) {
@@ -142,6 +144,14 @@ struct Peer {
   void ack_all() {
     REQUIRE(deliver(ack_frame(0, conn.application_space().next_send_packet_number)));
   }
+  void ack(uint64_t from, uint64_t to) { REQUIRE(deliver(ack_frame(from, to))); }
+  // Fires the loss-detection timer.
+  void expire() {
+    const auto t = conn.next_timeout();
+    REQUIRE(t);
+    now = *t;
+    conn.on_timeout(now);
+  }
 };
 
 TransportParams local_params(uint64_t max_data, uint64_t stream_data, uint64_t max_streams) {
@@ -159,7 +169,7 @@ Peer make_peer(const TransportParams& local, const TransportParams& peer, bool a
   auto conn = Connection::server(kVersion1, kOdcid, kScid, local);
   REQUIRE(conn);
   auto initial = hex(test::rfc::v1_client_protected);
-  REQUIRE(conn->recv(initial));
+  REQUIRE(conn->recv(initial, Instant{}));
   std::vector<uint8_t> buf(1500);
   REQUIRE(conn->send_acknowledgements(buf));
   if (app_keys) REQUIRE(conn->install_application_secrets(Algorithm::Aes128Gcm, kClientSecret, kServerSecret));
@@ -275,9 +285,14 @@ TEST_CASE("Connection charges only new bytes against the peer's MAX_DATA (D11)",
   CHECK(p.conn.tx_data() == 3000);
   CHECK(blocked);
 
-  // A lost packet is retransmitted although the connection credit is used up.
+  // The first packet is lost: later packets are acknowledged 100 ms later,
+  // and the loss timer (9/8 RTT after the first was sent) declares it lost.
+  // Its retransmission is sent although the connection credit is used up.
   REQUIRE(first_pn);
-  p.conn.on_packet_lost(*first_pn);
+  p.now += std::chrono::milliseconds(100);
+  p.ack(*first_pn + 1, p.conn.application_space().next_send_packet_number);
+  CHECK(p.conn.recovery().rtt().smoothed() == std::chrono::milliseconds(100));
+  p.expire();
   auto re = p.pull();
   REQUIRE(re);
   const auto re_streams = re->all<Stream>();
@@ -299,6 +314,7 @@ TEST_CASE("Connection charges only new bytes against the peer's MAX_DATA (D11)",
 
 TEST_CASE("Connection returns receive credit with MAX_STREAM_DATA and MAX_DATA", "[connection]") {
   auto p = make_peer(local_params(1000, 400, 10), local_params(1000, 1000, 0));
+  p.conn.confirm_handshake();
   const auto chunk = pattern(300);
   REQUIRE(p.deliver(encode({Stream{0, 0, chunk, false}})));
   bool fin = false;
@@ -319,8 +335,15 @@ TEST_CASE("Connection returns receive credit with MAX_STREAM_DATA and MAX_DATA",
   CHECK(md[0].max == 1600);
   CHECK(second->all<MaxStreamData>().size() == 1);
 
-  // A lost MAX_DATA is sent again with the current limit.
-  p.conn.on_packet_lost(second->pn);
+  // The packet with MAX_DATA is lost. The PTO fires, and with no stream data
+  // to resend the probe is a PING. Its ACK, 10 ms later, declares the earlier
+  // packets lost by time, so MAX_DATA is sent again with the current limit.
+  p.expire();
+  auto probe = p.pull();
+  REQUIRE(probe);
+  CHECK(probe->all<Ping>().size() == 1);
+  p.now += std::chrono::milliseconds(10);
+  p.ack(probe->pn, probe->pn + 1);
   auto again = p.pull();
   REQUIRE(again);
   REQUIRE(again->all<MaxData>().size() == 1);
@@ -349,8 +372,16 @@ TEST_CASE("Connection answers STOP_SENDING and surfaces RESET_STREAM once", "[co
   CHECK(p.conn.stream_recv(0, out).error() == Error::Done);
   CHECK(p.conn.rx_data() == 50);
 
-  // A lost RESET_STREAM is still retransmitted after collection.
-  p.conn.on_packet_lost(rs->pn);
+  // The RESET_STREAM packet is lost: a later packet (HANDSHAKE_DONE) is
+  // acknowledged a second later, and the RESET_STREAM is retransmitted even
+  // though the stream was collected.
+  p.conn.confirm_handshake();
+  p.now += std::chrono::seconds(1);
+  auto hd = p.pull();
+  REQUIRE(hd);
+  REQUIRE(hd->all<HandshakeDone>().size() == 1);
+  p.now += std::chrono::milliseconds(10);
+  p.ack(hd->pn, hd->pn + 1);
   bool resent = false;
   while (auto sp = p.pull()) resent = resent || !sp->all<ResetStream>().empty();
   CHECK(resent);
@@ -367,7 +398,15 @@ TEST_CASE("Connection sends HANDSHAKE_DONE and PATH_RESPONSE, rejects early 1-RT
   REQUIRE(hd);
   CHECK(hd->all<HandshakeDone>().size() == 1);
   CHECK_FALSE(p.pull());
-  p.conn.on_packet_lost(hd->pn);
+  // Lost HANDSHAKE_DONE: PTO probe (PING), then its ACK declares the first
+  // packet lost and HANDSHAKE_DONE is sent again.
+  p.expire();
+  auto probe = p.pull();
+  REQUIRE(probe);
+  CHECK(probe->all<Ping>().size() == 1);
+  CHECK(probe->all<HandshakeDone>().empty());
+  p.now += std::chrono::milliseconds(10);
+  p.ack(probe->pn, probe->pn + 1);
   auto again = p.pull();
   REQUIRE(again);
   CHECK(again->all<HandshakeDone>().size() == 1);
@@ -383,4 +422,116 @@ TEST_CASE("Connection sends HANDSHAKE_DONE and PATH_RESPONSE, rejects early 1-RT
 
   // Server-only frames from the client are a protocol violation.
   CHECK(p.deliver(encode({HandshakeDone{}})).error() == Error::InvalidPacket);
+}
+
+TEST_CASE("Connection sends no more than the congestion window allows (D14)", "[connection]") {
+  auto p = make_peer(local_params(1 << 20, 1 << 20, 10), local_params(1 << 22, 1 << 22, 0));
+  p.conn.confirm_handshake();
+  REQUIRE(p.deliver(encode({Stream{0, 0, bytes("x"), false}})));
+  const auto body = pattern(100000);
+  REQUIRE(*p.conn.stream_send(0, body, false) == body.size());
+
+  const uint64_t cwnd = p.conn.recovery().cwnd();
+  CHECK(cwnd == 10 * 1200);
+  size_t sent = 0;
+  while (auto sp = p.pull()) {
+    for (const Stream& s : sp->all<Stream>()) sent += s.data.size();
+  }
+  CHECK(p.conn.recovery().bytes_in_flight() <= cwnd);
+  CHECK(sent < cwnd);
+  CHECK(sent > cwnd - 2 * 1200);
+
+  // Acknowledging the window grows it (slow start) and releases more data.
+  p.now += std::chrono::milliseconds(50);
+  p.ack_all();
+  CHECK(p.conn.recovery().cwnd() > cwnd);
+  size_t more = 0;
+  while (auto sp = p.pull()) {
+    for (const Stream& s : sp->all<Stream>()) more += s.data.size();
+  }
+  CHECK(more > sent);
+  CHECK(p.conn.recovery().bytes_in_flight() <= p.conn.recovery().cwnd());
+
+  // With the window full, a peer packet still gets an ACK-only reply.
+  REQUIRE(p.deliver(encode({Ping{}})));
+  auto ack = p.pull();
+  REQUIRE(ack);
+  CHECK(ack->all<Ack>().size() == 1);
+  CHECK(ack->all<Stream>().empty());
+}
+
+TEST_CASE("Connection scales ACK Delay by the peer's ack_delay_exponent (D15)", "[connection]") {
+  auto peer_tp = local_params(1000, 1000, 1);
+  peer_tp.ack_delay_exponent = 3;
+  peer_tp.max_ack_delay = 25;
+  auto p = make_peer(local_params(1000, 1000, 10), peer_tp);
+  p.conn.confirm_handshake();
+
+  auto ack_with_delay = [&](uint64_t pn, uint64_t delay_units) {
+    RangeSet r;
+    r.insert(pn, pn + 1);
+    std::vector<uint8_t> b(ack_wire_len(r, delay_units));
+    Writer w(b);
+    REQUIRE(encode_ack(w, r, delay_units));
+    REQUIRE(p.deliver(b));
+  };
+
+  // First sample: 50 ms.
+  auto first = p.pull();
+  REQUIRE(first);
+  p.now += std::chrono::milliseconds(50);
+  ack_with_delay(first->pn, 0);
+  CHECK(p.conn.recovery().rtt().smoothed() == std::chrono::milliseconds(50));
+
+  // Second sample: 100 ms with ACK Delay 1000 units = 8 ms, adjusted to 92 ms.
+  REQUIRE(p.deliver(encode({Ping{}})));
+  REQUIRE(p.conn.stream_send(1, pattern(10), false));
+  auto second = p.pull();
+  REQUIRE(second);
+  p.now += std::chrono::milliseconds(100);
+  ack_with_delay(second->pn, 1000);
+  CHECK(p.conn.recovery().rtt().smoothed() == std::chrono::microseconds(50000 * 7 / 8 + 92000 / 8));
+}
+
+TEST_CASE("Connection delivers a response over a lossy path using recovery alone", "[connection]") {
+  for (uint32_t seed : {1u, 7u, 99u}) {
+    auto p = make_peer(local_params(1 << 20, 1 << 20, 10), local_params(1 << 22, 1 << 22, 0));
+    p.conn.confirm_handshake();
+    REQUIRE(p.deliver(encode({Stream{0, 0, bytes("GET"), true}})));
+    const auto body = pattern(200000);
+    REQUIRE(*p.conn.stream_send(0, body, true) == body.size());
+
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> got(body.size());
+    RangeSet have(SIZE_MAX);
+    RangeSet received_pns(SIZE_MAX);
+    bool fin = false;
+    int rounds = 0;
+    while (!(fin && have.size() == 1 && *have.smallest() == 0 && *have.largest() + 1 == body.size())) {
+      REQUIRE(++rounds < 2000);
+      bool any = false;
+      while (auto sp = p.pull()) {
+        any = true;
+        if (rng() % 10 == 0) continue;  // dropped on the path
+        received_pns.insert(sp->pn, sp->pn + 1);
+        for (const Stream& s : sp->all<Stream>()) {
+          std::copy(s.data.begin(), s.data.end(), got.begin() + static_cast<std::ptrdiff_t>(s.offset));
+          if (!s.data.empty()) have.insert(s.offset, s.offset + s.data.size());
+          fin = fin || s.fin;
+        }
+      }
+      p.now += std::chrono::milliseconds(20);
+      if (!received_pns.empty()) {
+        std::vector<uint8_t> b(ack_wire_len(received_pns, 0));
+        Writer w(b);
+        REQUIRE(encode_ack(w, received_pns, 0));
+        REQUIRE(p.deliver(b));
+      }
+      if (!any && p.conn.next_timeout()) p.expire();
+    }
+    CHECK(got == body);
+    // Everything is acknowledged eventually, and the window was reduced at
+    // least once by the losses.
+    CHECK(p.conn.recovery().congestion().ssthresh() != UINT64_MAX);
+  }
 }
