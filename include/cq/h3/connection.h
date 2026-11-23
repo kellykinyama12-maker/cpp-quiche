@@ -64,6 +64,13 @@ inline constexpr uint64_t kQpackBlockedStreams = 0x07;
 
 struct Settings {
   uint64_t max_field_section_size = 64 * 1024;
+  // Advertised to the client: the dynamic table its encoder may use for
+  // requests, and how many request streams may wait for its inserts.
+  uint64_t qpack_max_table_capacity = 4096;
+  uint64_t qpack_blocked_streams = 16;
+  // The table this server keeps for response headers (further limited by
+  // the client's SETTINGS).
+  uint64_t qpack_encoder_capacity = 4096;
 };
 
 struct Event {
@@ -72,6 +79,7 @@ struct Event {
     Data,      // body bytes are available: call recv_body() until Done
     Finished,  // the request stream ended cleanly
     Reset,     // the peer reset the request stream
+    GoAway,    // the client sent GOAWAY (it is closing); stream_id is its push ID
   };
   Type type = Type::Headers;
   uint64_t stream_id = 0;
@@ -81,7 +89,8 @@ struct Event {
 
 class ServerConnection {
  public:
-  explicit ServerConnection(Connection& quic, Settings settings = {}) : quic_(quic), settings_(settings) {}
+  explicit ServerConnection(Connection& quic, Settings settings = {})
+      : quic_(quic), settings_(settings), encoder_(settings.qpack_encoder_capacity) {}
   ServerConnection(const ServerConnection&) = delete;
   ServerConnection& operator=(const ServerConnection&) = delete;
 
@@ -100,9 +109,30 @@ class ServerConnection {
   // accepted (possibly 0). `fin` applies only when all of `body` is accepted.
   Result<size_t> send_body(uint64_t stream_id, Bytes body, bool fin);
 
+  // Graceful shutdown (RFC 9114 section 5.2). Sends GOAWAY: requests on
+  // client streams at or above `first_rejected` are reset with
+  // H3_REQUEST_REJECTED and never surface, so the client may retry them
+  // elsewhere. By default every request received so far is kept. A later
+  // call may only lower the ID. Error::InvalidState before the control
+  // stream is open, or for an ID that is not a client bidirectional stream
+  // ID or is above the previous GOAWAY.
+  Status goaway(std::optional<uint64_t> first_rejected = std::nullopt);
+  std::optional<uint64_t> goaway_id() const noexcept { return goaway_id_; }
+  // GOAWAY was sent and acknowledged, and every request below its ID is
+  // complete with its response acknowledged. Closing right away is allowed
+  // (RFC 9114 section 5.2), but some clients then drop responses they have
+  // not consumed yet; cq_server waits a moment first.
+  bool drained() const noexcept;
+  // Closes the QUIC connection with H3_NO_ERROR.
+  void close() noexcept { quic_.close(code::kNoError, true); }
+
   // The client's SETTINGS, once received.
   const std::optional<std::map<uint64_t, uint64_t>>& peer_settings() const noexcept { return peer_settings_; }
   std::optional<uint64_t> close_code() const noexcept { return close_code_; }
+  // QPACK state, for tests and statistics. decoder() is null until the
+  // control stream is open.
+  const QpackDecoder* decoder() const noexcept { return decoder_ ? &*decoder_ : nullptr; }
+  const QpackEncoder& encoder() const noexcept { return encoder_; }
 
  private:
   // Incremental QUIC varint reader.
@@ -123,6 +153,7 @@ class ServerConnection {
     FrameState frame;
     std::vector<uint8_t> headers;  // HEADERS payload being collected
     int header_sections = 0;       // 0: none, 1: request, 2: trailers
+    bool blocked = false;          // `headers` waits for QPACK inserts
     bool fin = false;
     bool finished = false;
     bool aborted = false;
@@ -149,27 +180,45 @@ class ServerConnection {
   Status collect_payload(uint64_t id, FrameState& f, std::vector<uint8_t>& into, bool& fin);
   Status process_uni(uint64_t id);
   Status on_control_frame(UniStream& s);
-  Status on_encoder_stream(UniStream& s);
-  Status on_decoder_stream(UniStream& s);
+  Status on_encoder_stream(Bytes data);
+  Status on_decoder_stream(Bytes data);
   Status on_settings(Bytes payload);
   Status validate_request(const std::vector<Header>& headers, bool trailers) const;
   void abort_request(uint64_t id, RequestStream& s, uint64_t h3_code);
+  // A request stream at or above our GOAWAY: rejected unread.
+  void reject_request(uint64_t id);
   Status flush(uint64_t id, RequestStream& s);
   Status open_control_stream();
+  // Writes pending QPACK instructions to our encoder and decoder streams.
+  Status flush_qpack();
+  // Decodes the HEADERS payload in s.headers; may leave the stream blocked.
+  Status decode_headers(uint64_t id, RequestStream& s);
   std::unexpected<Error> connection_error(uint64_t h3_code);
 
   Connection& quic_;
   Settings settings_;
+  std::optional<QpackDecoder> decoder_;
+  QpackEncoder encoder_;
+  // Our QPACK streams (server unidirectional 7 and 11) and unsent bytes.
+  bool qpack_streams_open_ = false;
+  std::vector<uint8_t> encoder_out_, decoder_out_;
   std::map<uint64_t, RequestStream> requests_;
   // Request streams whose request and response are both done, by id >> 2.
   // Later bytes on them are discarded rather than parsed as a new request.
   RangeSet done_requests_{SIZE_MAX};
+  // Done requests whose QUIC stream still has data to deliver; a drained
+  // connection must not close before they are acknowledged.
+  std::set<uint64_t> delivering_;
   std::map<uint64_t, UniStream> uni_;
   std::deque<Event> events_;
   std::optional<std::map<uint64_t, uint64_t>> peer_settings_;
   std::optional<uint64_t> control_id_, encoder_id_, decoder_id_;
   std::optional<uint64_t> max_push_id_;  // the client's MAX_PUSH_ID
   std::optional<uint64_t> peer_goaway_;  // the client's last GOAWAY push ID
+  // Request streams at or above our GOAWAY, rejected once it is acknowledged.
+  std::set<uint64_t> pending_rejects_;
+  std::optional<uint64_t> goaway_id_;    // our last GOAWAY
+  uint64_t next_request_id_ = 0;         // above every request stream seen
   std::optional<uint64_t> close_code_;
   bool control_opened_ = false;
   bool reading_body_ = false;

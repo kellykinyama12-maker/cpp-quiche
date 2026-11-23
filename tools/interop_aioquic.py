@@ -28,9 +28,10 @@ from aioquic.asyncio import connect
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated, HandshakeCompleted, StreamDataReceived
 from aioquic.asyncio.protocol import QuicConnectionProtocol
-from aioquic.h3.connection import H3_ALPN, H3Connection
-from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.h3.connection import H3_ALPN, MAX_FIELD_SECTION_SIZE, H3Connection, Setting
+from aioquic.h3.events import DataReceived, GoAwayReceived, HeadersReceived
 from aioquic.tls import CipherSuite
+import pylsqpack
 
 
 def expected(n: int) -> bytes:
@@ -68,12 +69,34 @@ class HqClient(QuicConnectionProtocol):
                     w.set_exception(ConnectionError(f"terminated: 0x{event.error_code:x} {event.reason_phrase}"))
 
 
+class TableH3Connection(H3Connection):
+    """aioquic with a 4096-byte QPACK dynamic table and 16 blocked streams, so
+    cq_server's encoder feeds pylsqpack's decoder (and the other way round)."""
+
+    def __init__(self, quic):
+        super().__init__(quic)
+        self._max_table_capacity = 4096
+        self._blocked_streams = 16
+        self._decoder = pylsqpack.Decoder(4096, 16, max_field_section_size=MAX_FIELD_SECTION_SIZE)
+
+    def _get_local_settings(self):
+        settings = super()._get_local_settings()
+        settings[Setting.QPACK_MAX_TABLE_CAPACITY] = 4096
+        settings[Setting.QPACK_BLOCKED_STREAMS] = 16
+        return settings
+
+
 class H3Client(QuicConnectionProtocol):
+    connection_class = H3Connection
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._h3 = H3Connection(self._quic)
+        self._h3 = self.connection_class(self._quic)
         self._waiters = {}
         self._responses = {}
+        self.goaway_ids = []
+        self.close_code = None
+        self.terminated = self._loop.create_future()
 
     async def get(self, path: str, method: str = "GET", body: bytes = b"") -> bytes:
         stream_id = self._quic.get_next_available_stream_id()
@@ -98,11 +121,17 @@ class H3Client(QuicConnectionProtocol):
 
     def quic_event_received(self, event):
         if isinstance(event, ConnectionTerminated):
+            self.close_code = event.error_code
+            if not self.terminated.done():
+                self.terminated.set_result(None)
             for w in self._waiters.values():
                 if not w.done():
                     w.set_exception(ConnectionError(f"terminated: 0x{event.error_code:x} {event.reason_phrase}"))
             return
         for ev in self._h3.handle_event(event):
+            if isinstance(ev, GoAwayReceived):
+                self.goaway_ids.append(ev.stream_id)
+                continue
             r = self._responses.get(ev.stream_id)
             if r is None:
                 continue
@@ -116,16 +145,20 @@ class H3Client(QuicConnectionProtocol):
                     w.set_result(None)
 
 
+class H3TableClient(H3Client):
+    connection_class = TableH3Connection
+
+
 def config(alpn="hq-interop", **kw) -> QuicConfiguration:
     c = QuicConfiguration(is_client=True, alpn_protocols=[alpn], server_name="localhost", **kw)
     c.verify_mode = ssl.CERT_NONE
     return c
 
 
-async def run_case(name, host, port, paths, cfg=None, h3=False, post_body=b""):
+async def run_case(name, host, port, paths, cfg=None, h3=False, post_body=b"", qpack_table=False):
     start = time.monotonic()
     cfg = cfg or config(H3_ALPN[0] if h3 else "hq-interop")
-    protocol = H3Client if h3 else HqClient
+    protocol = (H3TableClient if qpack_table else H3Client) if h3 else HqClient
     async with connect(host, port, configuration=cfg, create_protocol=protocol) as client:
         if h3:
             bodies = await asyncio.gather(*(client.get(p, "POST" if post_body else "GET", post_body) for p in paths))
@@ -186,6 +219,41 @@ async def start_proxy(host, port, loss, seed):
     return proxy, transport, upstream
 
 
+async def run_goaway_case(name, host, port, requests, server=None):
+    """After `requests` requests (cq_server --max-requests), or at shutdown
+    (--max-seconds), the server sends GOAWAY, finishes the requests it kept and
+    closes with H3_NO_ERROR (RFC 9114 section 5.2)."""
+    start = time.monotonic()
+    async with connect(host, port, configuration=config(H3_ALPN[0]), create_protocol=H3Client) as client:
+        bodies = await asyncio.gather(*(client.get(f"/{1000 * (i + 1)}") for i in range(requests)))
+        for i, body in enumerate(bodies):
+            if body != expected(1000 * (i + 1)):
+                raise AssertionError(f"{name}: request {i} returned {len(body)} bytes")
+        await asyncio.wait_for(client.terminated, timeout=15)
+        if client.goaway_ids != [4 * requests]:
+            raise AssertionError(f"{name}: GOAWAY IDs {client.goaway_ids}, want [{4 * requests}]")
+        if client.close_code != 0x100:
+            raise AssertionError(f"{name}: closed with 0x{client.close_code:x}, want H3_NO_ERROR")
+    if server is not None:
+        # A shutting-down server exits once its connections are closed.
+        for _ in range(100):
+            if server.poll() is not None:
+                break
+            await asyncio.sleep(0.1)
+        if server.poll() is None:
+            raise AssertionError(f"{name}: server did not exit after draining")
+    print(f"PASS {name}: {requests} request(s), GOAWAY {client.goaway_ids[0]}, H3_NO_ERROR "
+          f"in {time.monotonic() - start:.2f}s")
+
+
+def start_server(path, *extra):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([path, "--port", str(port), *extra], stderr=subprocess.DEVNULL)
+    return proc, port
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
@@ -194,17 +262,24 @@ async def main():
     ap.add_argument("--server")
     args = ap.parse_args()
     h, p = args.host, args.port
-    server = None
+    servers = []
     if args.server:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.bind(("127.0.0.1", 0))
-            p = s.getsockname()[1]
-        server = subprocess.Popen([args.server, "--port", str(p), "--max-seconds", "600"], stderr=subprocess.DEVNULL)
+        server, p = start_server(args.server, "--max-seconds", "600")
+        servers.append(server)
         await asyncio.sleep(0.5)
     try:
         await run_all(h, p, args.loss)
+        if args.server:
+            goaway_server, gp = start_server(args.server, "--max-seconds", "600", "--max-requests", "3")
+            servers.append(goaway_server)
+            await asyncio.sleep(0.5)
+            await run_goaway_case("h3-goaway", h, gp, 3)
+            shutdown_server, sp = start_server(args.server, "--max-seconds", "2", "--grace-seconds", "5")
+            servers.append(shutdown_server)
+            await asyncio.sleep(0.5)
+            await run_goaway_case("h3-shutdown", h, sp, 1, server=shutdown_server)
     finally:
-        if server:
+        for server in servers:
             server.kill()
             server.wait()
 
@@ -220,6 +295,8 @@ async def run_all(h, p, loss):
     await run_case("h3-transfer-1MB", h, p, ["/1000000"], h3=True)
     await run_case("h3-multiplexing", h, p, [f"/{1000 * (i + 1)}" for i in range(20)], h3=True)
     await run_case("h3-post", h, p, ["/1000"], h3=True, post_body=b"x" * 50000)
+    await run_case("h3-qpack-dynamic-table", h, p, [f"/{1000 * (i + 1)}" for i in range(30)], h3=True,
+                   qpack_table=True)
     if loss > 0:
         for seed in (1, 2, 3):
             proxy, t1, t2 = await start_proxy(h, p, loss, seed)
@@ -227,7 +304,8 @@ async def run_all(h, p, loss):
             await run_case(f"lossy-{int(loss * 100)}%-seed{seed}", "127.0.0.1", port,
                            ["/hello", "/300000", "/50000"])
             await run_case(f"h3-lossy-{int(loss * 100)}%-seed{seed}", "127.0.0.1", port,
-                           ["/hello", "/300000", "/50000"], h3=True)
+                           ["/hello", "/300000", "/50000"] + [f"/{100 * i}" for i in range(1, 11)], h3=True,
+                           qpack_table=True)
             print(f"     proxy dropped {proxy.dropped} datagrams")
             t1.close()
             t2.close()

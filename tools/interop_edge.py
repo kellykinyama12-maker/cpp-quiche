@@ -77,6 +77,13 @@ async function run() {
     if (!same(await bytes("/1mb.bin"), pattern(1000000))) throw new Error("content mismatch");
   });
   await t("multiplexing", async () => {
+    // ?sequential: one fetch at a time (the GOAWAY run; see main()).
+    if (location.search.includes("sequential")) {
+      for (let i = 0; i < 20; ++i) {
+        if (!same(await bytes("/m" + i + ".bin"), pattern(1000 * (i + 1)))) throw new Error("m" + i);
+      }
+      return;
+    }
     const got = await Promise.all([...Array(20).keys()].map(i => bytes("/m" + i + ".bin")));
     got.forEach((b, i) => { if (!same(b, pattern(1000 * (i + 1)))) throw new Error("m" + i); });
   });
@@ -213,15 +220,19 @@ def netlog_problems(path: str, port: int):
         if name == "QUIC_SESSION_PACKET_LOST":
             lost += 1
         elif name in ("QUIC_SESSION_CLOSED", "QUIC_SESSION_CONNECTION_CLOSE_FRAME_RECEIVED"):
-            if p.get("quic_error") not in (None, 0, 70):  # 70: QUIC_CONNECTION_CANCELLED
+            # 70: QUIC_CONNECTION_CANCELLED (Edge exiting); wire 0x100: H3_NO_ERROR (our graceful close).
+            if p.get("quic_error") not in (None, 0, 70) and p.get("quic_wire_error") != 0x100:
                 problems.append(f"{name} {json.dumps(p)}")
-        elif name in ("QUIC_SESSION_RST_STREAM_FRAME_RECEIVED", "QUIC_SESSION_STOP_SENDING_FRAME_RECEIVED",
-                      "HTTP3_UNKNOWN_FRAME_RECEIVED"):
+        elif name in ("QUIC_SESSION_RST_STREAM_FRAME_RECEIVED", "QUIC_SESSION_STOP_SENDING_FRAME_RECEIVED"):
+            # H3_REQUEST_REJECTED follows our GOAWAY; the client retries those.
+            if p.get("ietf_error_code") != 0x10B:
+                problems.append(f"{name} {json.dumps(p)}")
+        elif name == "HTTP3_UNKNOWN_FRAME_RECEIVED":
             problems.append(f"{name} {json.dumps(p)}")
     return problems, (lost if ours else None)
 
 
-def run_edge(edge: str, port: int, pin: str, work: str, name: str, timeout: float):
+def run_edge(edge: str, port: int, pin: str, work: str, name: str, timeout: float, query: str = ""):
     profile = os.path.join(work, f"profile-{name}")
     netlog = os.path.join(work, f"netlog-{name}.json")
     args = [
@@ -230,7 +241,7 @@ def run_edge(edge: str, port: int, pin: str, work: str, name: str, timeout: floa
         f"--user-data-dir={profile}", "--enable-quic", f"--origin-to-force-quic-on=localhost:{port}",
         f"--ignore-certificate-errors-spki-list={pin}", "--host-resolver-rules=MAP localhost 127.0.0.1",
         f"--log-net-log={netlog}", "--virtual-time-budget=60000", "--dump-dom",
-        f"https://localhost:{port}/index.html",
+        f"https://localhost:{port}/index.html{query}",
     ]
     start = time.monotonic()
     r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -276,22 +287,35 @@ def main() -> int:
         with open(os.path.join(root, f"m{i}.bin"), "wb") as f:
             f.write(pattern(1000 * (i + 1)))
 
-    port = free_udp_port()
-    cert = os.path.join(work, "cert.der")
-    server_log = open(os.path.join(work, "server.log"), "w")
-    server = subprocess.Popen([args.server, "--port", str(port), "--root", root, "--cert-out", cert,
-                               "--max-seconds", "900"], stderr=server_log)
-    ok = True
-    proxies = []
-    try:
+    servers = []
+
+    def start_server(name, *extra):
+        port = free_udp_port()
+        cert = os.path.join(work, f"cert-{name}.der")
+        log = open(os.path.join(work, f"server-{name}.log"), "w")
+        proc = subprocess.Popen([args.server, "--port", str(port), "--root", root, "--cert-out", cert,
+                                 "--max-seconds", "900", *extra], stderr=log)
+        servers.append((proc, log))
         for _ in range(50):
             if os.path.exists(cert) and os.path.getsize(cert) > 0:
                 break
             time.sleep(0.1)
         time.sleep(0.2)
         with open(cert, "rb") as f:
-            pin = spki_pin(f.read())
+            return port, spki_pin(f.read())
+
+    ok = True
+    proxies = []
+    try:
+        port, pin = start_server("main")
         ok = run_edge(edge, port, pin, work, "direct", 120)
+        if ok:
+            # GOAWAY after every 4 requests: Edge moves to new connections
+            # (RFC 9114 section 5.2). Fetches go one at a time: when a GOAWAY
+            # lands in a burst, Chromium can fail a fetch it had just bound to
+            # that connection (ERR_CONNECTION_CLOSED) without sending it.
+            gport, gpin = start_server("goaway", "--max-requests", "4")
+            ok = run_edge(edge, gport, gpin, work, "goaway-every-4-requests", 120, "?sequential")
         if ok and args.loss > 0:
             for seed in (1, 2, 3):
                 proxy = LossyProxy(port, args.loss, seed)
@@ -307,9 +331,10 @@ def main() -> int:
     finally:
         for proxy in proxies:
             proxy.running = False
-        server.kill()
-        server.wait()
-        server_log.close()
+        for proc, log in servers:
+            proc.kill()
+            proc.wait()
+            log.close()
         if args.keep or not ok:
             print(f"work directory: {work}")
         else:

@@ -8,7 +8,7 @@ namespace cq::h3 {
 namespace {
 
 constexpr size_t kMaxControlPayload = 4096;
-constexpr size_t kMaxEncoderBuffered = 64;
+constexpr uint64_t kControlStreamId = 3;  // our control stream (RFC 9000 section 2.1)
 
 bool is_http2_reserved_frame(uint64_t type) noexcept {
   // RFC 9114 section 7.2.8: HTTP/2 PRIORITY, PING, WINDOW_UPDATE, CONTINUATION.
@@ -84,12 +84,18 @@ Status ServerConnection::collect_payload(uint64_t id, FrameState& f, std::vector
 Status ServerConnection::open_control_stream() {
   // Server-initiated unidirectional streams: 3, 7, 11, ... (RFC 9000 2.1).
   constexpr uint64_t kControlStream = 3;
+  // The dynamic table needs our encoder and decoder streams too.
+  const auto& tp = quic_.peer_transport_params();
+  qpack_streams_open_ = tp && tp->initial_max_streams_uni >= 3;
+  const uint64_t table = qpack_streams_open_ ? settings_.qpack_max_table_capacity : 0;
+  const uint64_t blocked = qpack_streams_open_ ? settings_.qpack_blocked_streams : 0;
+  decoder_.emplace(table, blocked);
   std::array<uint8_t, 64> payload{};
   Writer p(payload);
   CQ_CHECK(p.varint(setting::kQpackMaxTableCapacity));
-  CQ_CHECK(p.varint(0));
+  CQ_CHECK(p.varint(table));
   CQ_CHECK(p.varint(setting::kQpackBlockedStreams));
-  CQ_CHECK(p.varint(0));
+  CQ_CHECK(p.varint(blocked));
   CQ_CHECK(p.varint(setting::kMaxFieldSectionSize));
   CQ_CHECK(p.varint(settings_.max_field_section_size));
   std::array<uint8_t, 96> buf{};
@@ -101,6 +107,35 @@ Status ServerConnection::open_control_stream() {
   auto n = quic_.stream_send(kControlStream, w.written(), false);
   if (!n || *n != w.offset()) return connection_error(code::kInternalError);
   control_opened_ = true;
+  if (qpack_streams_open_) {
+    encoder_out_.push_back(0x02);  // stream types (RFC 9204 section 4.2)
+    decoder_out_.push_back(0x03);
+    CQ_CHECK(flush_qpack());
+  }
+  return {};
+}
+
+Status ServerConnection::flush_qpack() {
+  if (!qpack_streams_open_) return {};
+  const auto enc = encoder_.take_instructions();
+  encoder_out_.insert(encoder_out_.end(), enc.begin(), enc.end());
+  if (decoder_) {
+    const auto dec = decoder_->take_instructions();
+    decoder_out_.insert(decoder_out_.end(), dec.begin(), dec.end());
+  }
+  constexpr uint64_t kEncoderStream = 7;
+  constexpr uint64_t kDecoderStream = 11;
+  for (auto [id, out] : {std::pair{kEncoderStream, &encoder_out_}, std::pair{kDecoderStream, &decoder_out_}}) {
+    if (out->empty()) continue;
+    auto n = quic_.stream_send(id, *out, false);
+    if (!n) {
+      if (n.error() == Error::Done) continue;  // no credit yet
+      // The client stopped reading a critical stream (RFC 9204 section 4.2).
+      if (n.error() == Error::StreamStopped) return connection_error(code::kClosedCriticalStream);
+      return connection_error(code::kInternalError);
+    }
+    out->erase(out->begin(), out->begin() + static_cast<std::ptrdiff_t>(*n));
+  }
   return {};
 }
 
@@ -114,6 +149,10 @@ Status ServerConnection::on_settings(Bytes payload) {
     // HTTP/2 setting identifiers are reserved (RFC 9114 section 7.2.4.1).
     if (*id >= 0x02 && *id <= 0x05) return connection_error(code::kSettingsError);
     if (!settings.emplace(*id, *value).second) return connection_error(code::kSettingsError);
+  }
+  if (qpack_streams_open_) {
+    auto get = [&](uint64_t id) { return settings.contains(id) ? settings.at(id) : uint64_t{0}; };
+    encoder_.configure(get(setting::kQpackMaxTableCapacity), get(setting::kQpackBlockedStreams));
   }
   peer_settings_ = std::move(settings);
   return {};
@@ -141,44 +180,23 @@ Status ServerConnection::on_control_frame(UniStream& s) {
     if (!max_push_id_ || *id > *max_push_id_) return connection_error(code::kIdError);
   } else if (s.frame.type == frame::kGoaway) {
     if (peer_goaway_ && *id > *peer_goaway_) return connection_error(code::kIdError);
+    const bool first = !peer_goaway_;
     peer_goaway_ = *id;
+    if (first) events_.push_back(Event{Event::Type::GoAway, *id, {}, false});
   }
   return {};
 }
 
-Status ServerConnection::on_decoder_stream(UniStream& s) {
-  // With no dynamic table, no field section needs acknowledging and nothing
-  // was inserted, so only Stream Cancellation is valid (RFC 9204 sections
-  // 4.4.1 to 4.4.3).
-  while (!s.payload.empty()) {
-    const uint8_t first = s.payload[0];
-    if ((first & 0xc0) != 0x40) return connection_error(code::kQpackDecoderStreamError);
-    Reader r(s.payload);
-    auto stream_id = decode_prefix_int(r, 6);
-    if (!stream_id) {
-      if (stream_id.error() == Error::BufferTooShort && s.payload.size() < kMaxEncoderBuffered) return {};
-      return connection_error(code::kQpackDecoderStreamError);
-    }
-    s.payload.erase(s.payload.begin(), s.payload.begin() + static_cast<std::ptrdiff_t>(r.offset()));
-  }
+Status ServerConnection::on_decoder_stream(Bytes data) {
+  // Acknowledgments for our encoder (RFC 9204 section 4.4).
+  if (!encoder_.on_decoder_stream(data)) return connection_error(code::kQpackDecoderStreamError);
   return {};
 }
 
-Status ServerConnection::on_encoder_stream(UniStream& s) {
-  // Only Set Dynamic Table Capacity 0 is valid: the advertised capacity is
-  // zero (RFC 9204 section 4.3.1).
-  while (!s.payload.empty()) {
-    const uint8_t first = s.payload[0];
-    if ((first & 0xe0) != 0x20) return connection_error(code::kQpackEncoderStreamError);
-    Reader r(s.payload);
-    auto cap = decode_prefix_int(r, 5);
-    if (!cap) {
-      if (cap.error() == Error::BufferTooShort && s.payload.size() < kMaxEncoderBuffered) return {};
-      return connection_error(code::kQpackEncoderStreamError);
-    }
-    if (*cap != 0) return connection_error(code::kQpackEncoderStreamError);
-    s.payload.erase(s.payload.begin(), s.payload.begin() + static_cast<std::ptrdiff_t>(r.offset()));
-  }
+Status ServerConnection::on_encoder_stream(Bytes data) {
+  // The client's inserts into the table we decode requests with (RFC 9204
+  // section 4.3); they may unblock request streams.
+  if (!decoder_ || !decoder_->on_encoder_stream(data)) return connection_error(code::kQpackEncoderStreamError);
   return {};
 }
 
@@ -267,13 +285,13 @@ Status ServerConnection::process_uni(uint64_t id) {
       break;
     case UniKind::QpackEncoder:
     case UniKind::QpackDecoder: {
-      std::array<uint8_t, 64> buf{};
+      std::array<uint8_t, 1024> buf{};
       for (;;) {
         auto n = read(id, buf, fin);
         if (!n) return critical_closed(n.error());
         if (*n == 0) break;
-        s.payload.insert(s.payload.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(*n));
-        CQ_CHECK(s.kind == UniKind::QpackEncoder ? on_encoder_stream(s) : on_decoder_stream(s));
+        const Bytes data(buf.data(), *n);
+        CQ_CHECK(s.kind == UniKind::QpackEncoder ? on_encoder_stream(data) : on_decoder_stream(data));
       }
       break;
     }
@@ -353,18 +371,54 @@ Status ServerConnection::validate_request(const std::vector<Header>& headers, bo
 
 void ServerConnection::abort_request(uint64_t id, RequestStream& s, uint64_t h3_code) {
   s.aborted = true;
+  s.blocked = false;
+  s.headers.clear();
   s.out.clear();
   s.out_fin = false;
   s.response_done = true;
+  if (decoder_ && !s.finished) decoder_->cancel_stream(id);
   (void)quic_.stream_stop_sending(id, h3_code);
   (void)quic_.stream_reset(id, h3_code);
+}
+
+Status ServerConnection::decode_headers(uint64_t id, RequestStream& s) {
+  // Before our SETTINGS are sent the client may not use the dynamic table.
+  if (!decoder_) decoder_.emplace(0, 0);
+  auto decoded = decoder_->decode(id, s.headers, static_cast<size_t>(settings_.max_field_section_size));
+  if (!decoded) {
+    if (decoded.error() == Error::ExcessiveLoad) {
+      abort_request(id, s, code::kExcessiveLoad);
+      return {};
+    }
+    return connection_error(code::kQpackDecompressionFailed);
+  }
+  if (!*decoded) {
+    // RFC 9204 section 2.2.1: the rest of the stream stays unread (and in
+    // its flow-control window) until the inserts arrive.
+    s.blocked = true;
+    return {};
+  }
+  s.blocked = false;
+  s.headers.clear();
+  const bool trailers = s.header_sections == 1;
+  if (!validate_request(**decoded, trailers)) {
+    abort_request(id, s, code::kMessageError);
+    return {};
+  }
+  ++s.header_sections;
+  events_.push_back(Event{Event::Type::Headers, id, std::move(**decoded), trailers});
+  s.frame.phase = Phase::Type;
+  return {};
 }
 
 Status ServerConnection::process_request(uint64_t id) {
   RequestStream& s = requests_[id];
   auto on_error = [&](Error e) -> Status {
     if (e == Error::StreamReset) {
+      if (decoder_ && !s.finished) decoder_->cancel_stream(id);
       s.aborted = true;
+      s.blocked = false;
+      s.headers.clear();
       s.response_done = true;
       s.out.clear();
       events_.push_back(Event{Event::Type::Reset, id, {}, false});
@@ -372,6 +426,12 @@ Status ServerConnection::process_request(uint64_t id) {
     }
     return std::unexpected(e);
   };
+  if (s.blocked) {
+    // Nothing is read while blocked, but a reset must still be noticed.
+    auto r = quic_.stream_recv(id, MutBytes{});
+    if (!r && r.error() == Error::StreamReset) return on_error(r.error());
+    return {};
+  }
   if (s.aborted || s.finished) {
     // Discard anything more; the request is over.
     std::array<uint8_t, 256> scratch{};
@@ -405,23 +465,9 @@ Status ServerConnection::process_request(uint64_t id) {
           if (s.fin) return connection_error(code::kFrameError);
           return {};
         }
-        auto decoded = decode_field_section(s.headers, static_cast<size_t>(settings_.max_field_section_size));
-        s.headers.clear();
-        if (!decoded) {
-          if (decoded.error() == Error::ExcessiveLoad) {
-            abort_request(id, s, code::kExcessiveLoad);
-            return {};
-          }
-          return connection_error(code::kQpackDecompressionFailed);
-        }
-        const bool trailers = s.header_sections == 1;
-        if (!validate_request(*decoded, trailers)) {
-          abort_request(id, s, code::kMessageError);
-          return {};
-        }
-        ++s.header_sections;
-        events_.push_back(Event{Event::Type::Headers, id, std::move(*decoded), trailers});
-        f.phase = Phase::Type;
+        CQ_CHECK(decode_headers(id, s));
+        // Blocked on QPACK inserts, or rejected.
+        if (s.blocked || s.aborted) return {};
         continue;
       }
       // Unknown and extension frames are skipped (RFC 9114 section 9).
@@ -555,15 +601,16 @@ Status ServerConnection::send_response(uint64_t stream_id, std::span<const Heade
   if (it == requests_.end()) return fail(Error::InvalidState);
   RequestStream& s = it->second;
   if (s.aborted || s.response_done || s.out_fin) return fail(Error::InvalidState);
-  std::vector<uint8_t> block(field_section_max_len(headers));
-  Writer bw(block);
-  CQ_CHECK(encode_field_section(headers, bw));
+  std::vector<uint8_t> block;
+  CQ_CHECK(encoder_.encode(stream_id, headers, block));
+  // Insert instructions go out before the HEADERS that may reference them.
+  CQ_CHECK(flush_qpack());
   std::array<uint8_t, 16> hdr{};
   Writer hw(hdr);
   CQ_CHECK(hw.varint(frame::kHeaders));
-  CQ_CHECK(hw.varint(bw.offset()));
+  CQ_CHECK(hw.varint(block.size()));
   s.out.insert(s.out.end(), hdr.begin(), hdr.begin() + static_cast<std::ptrdiff_t>(hw.offset()));
-  s.out.insert(s.out.end(), block.begin(), block.begin() + static_cast<std::ptrdiff_t>(bw.offset()));
+  s.out.insert(s.out.end(), block.begin(), block.end());
   s.out_fin = fin;
   return flush(stream_id, s);
 }
@@ -623,21 +670,52 @@ Status ServerConnection::process() {
         }
         continue;
       }
+      if (!requests_.contains(id)) {
+        if (goaway_id_ && id >= *goaway_id_) {
+          // Reset only once the client has the GOAWAY, so it knows the
+          // request was not processed and retries it (Chromium treats an
+          // earlier H3_REQUEST_REJECTED as a failure).
+          pending_rejects_.insert(id);
+          continue;
+        }
+        next_request_id_ = std::max(next_request_id_, id + 4);
+      }
       CQ_CHECK(process_request(id));
     } else {
       CQ_CHECK(process_uni(id));
     }
+  }
+  // Inserts that arrived on the encoder stream may unblock request streams.
+  if (decoder_ && decoder_->blocked_streams() > 0) {
+    for (auto& [id, s] : requests_) {
+      if (!s.blocked) continue;
+      CQ_CHECK(decode_headers(id, s));
+      if (!s.blocked && !s.aborted) CQ_CHECK(process_request(id));
+    }
+  }
+  CQ_CHECK(flush_qpack());
+  if (!pending_rejects_.empty() && quic_.stream_acked(kControlStreamId)) {
+    for (uint64_t id : pending_rejects_) {
+      if (auto it = requests_.find(id); it != requests_.end()) {
+        if (!it->second.aborted) abort_request(id, it->second, code::kRequestRejected);
+      } else {
+        reject_request(id);
+      }
+    }
+    pending_rejects_.clear();
   }
   for (auto it = requests_.begin(); it != requests_.end();) {
     CQ_CHECK(flush(it->first, it->second));
     const RequestStream& s = it->second;
     if ((s.finished || s.aborted) && s.response_done && s.out.empty()) {
       done_requests_.insert(it->first >> 2, (it->first >> 2) + 1);
+      if (quic_.stream_open(it->first)) delivering_.insert(it->first);
       it = requests_.erase(it);
     } else {
       ++it;
     }
   }
+  std::erase_if(delivering_, [&](uint64_t id) { return !quic_.stream_open(id); });
   return {};
 }
 
@@ -646,6 +724,62 @@ std::optional<Event> ServerConnection::poll() {
   Event e = std::move(events_.front());
   events_.pop_front();
   return e;
+}
+
+// ---- Graceful shutdown -----------------------------------------------------------------
+
+Status ServerConnection::goaway(std::optional<uint64_t> first_rejected) {
+  if (close_code_ || !control_opened_) return fail(Error::InvalidState);
+  const uint64_t id = first_rejected.value_or(next_request_id_);
+  // A server's GOAWAY carries a client-initiated bidirectional stream ID.
+  if (id % 4 != 0 || id > kMaxVarint) return fail(Error::InvalidState);
+  if (goaway_id_) {
+    if (id > *goaway_id_) return fail(Error::InvalidState);
+    if (id == *goaway_id_) return {};
+  }
+  std::array<uint8_t, 16> buf{};
+  Writer w(buf);
+  CQ_CHECK(w.varint(frame::kGoaway));
+  CQ_CHECK(w.varint(varint_len(id)));
+  CQ_CHECK(w.varint(id));
+  constexpr uint64_t kControlStream = 3;
+  auto n = quic_.stream_send(kControlStream, w.written(), false);
+  if (!n || *n != w.offset()) return connection_error(code::kInternalError);
+  goaway_id_ = id;
+  // Requests already open at or above the ID are rejected too, once the
+  // client has the GOAWAY.
+  for (auto& [sid, s] : requests_) {
+    if (sid >= id && !s.aborted) pending_rejects_.insert(sid);
+  }
+  return {};
+}
+
+void ServerConnection::reject_request(uint64_t id) {
+  // RFC 9114 section 5.2: not processed; the client may retry it.
+  if (decoder_) decoder_->cancel_stream(id);
+  (void)quic_.stream_stop_sending(id, code::kRequestRejected);
+  (void)quic_.stream_reset(id, code::kRequestRejected);
+  std::array<uint8_t, 256> scratch{};
+  for (;;) {
+    auto n = quic_.stream_recv(id, scratch);
+    if (!n || n->len == 0) break;
+  }
+  done_requests_.insert(id >> 2, (id >> 2) + 1);
+}
+
+bool ServerConnection::drained() const noexcept {
+  if (!goaway_id_ || !requests_.empty()) return false;
+  // The client must have the GOAWAY: once closing, QUIC sends nothing else.
+  if (!quic_.stream_acked(kControlStreamId)) return false;
+  // Responses must have reached the client, not just QUIC's send buffer.
+  for (uint64_t id : delivering_) {
+    if (quic_.stream_open(id)) return false;
+  }
+  // Every stream below the ID has been seen and completed.
+  const uint64_t need = *goaway_id_ / 4;
+  if (need == 0) return true;
+  const auto it = done_requests_.begin();
+  return it != done_requests_.end() && it->start == 0 && it->end >= need;
 }
 
 }  // namespace cq::h3

@@ -104,6 +104,19 @@ def main():
     write("fuzz_qpack", "rfc9204_b1", b"\x00" + bytes.fromhex("0000510b2f696e6465782e68746d6c"))
     write("fuzz_qpack", "literals", b"\x00" + bytes.fromhex("0000d9" "5f1d03313233" "2a82a8eb83a8eb10649cbf"))
     write("fuzz_qpack", "huffman", b"\x01" + bytes.fromhex("f1e3c2e5f23a6ba0ab90f4ff"))
+    # Selector 2: decoder records [kind][len][bytes]: the RFC 9204 B.2
+    # encoder stream and stream 4 section, then a blocked section, a
+    # Duplicate, and the section again.
+    b2_enc = bytes.fromhex("3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468")
+    dec = bytes([1, len(b2_enc)]) + b2_enc + bytes([2, 4]) + bytes.fromhex("03811011")
+    dec += bytes([4, 5]) + bytes.fromhex("050080c181") + bytes([1, 1, 0x00]) + bytes([1, 1, 0x00])
+    dec += bytes([4, 5]) + bytes.fromhex("050080c181")
+    write("fuzz_qpack", "dynamic_decoder", b"\x02" + dec)
+    # Selector 3: lag 2, then header lists [count][name][len][value]...
+    lists = b""
+    for i in range(12):
+        lists += bytes([3, 0, 9]) + b"cq-server" + bytes([1, 9]) + b"text/html" + bytes([2, 1]) + bytes([0x30 + i % 4])
+    write("fuzz_qpack", "round_trip", b"\x03" + bytes([2]) + lists)
 
     # Client Initial plaintext for accept(): (len u16, frames). The RFC 9001
     # client Initial CRYPTO frame carries a real ClientHello (no ALPN or QUIC

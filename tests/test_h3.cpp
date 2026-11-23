@@ -158,10 +158,14 @@ TEST_CASE("HTTP/3 serves a GET with SETTINGS on the control stream", "[h3]") {
     const uint64_t id = *sr.varint();
     settings[id] = *sr.varint();
   }
-  CHECK(settings.at(h3::setting::kQpackMaxTableCapacity) == 0);
-  CHECK(settings.at(h3::setting::kQpackBlockedStreams) == 0);
+  CHECK(settings.at(h3::setting::kQpackMaxTableCapacity) == 4096);
+  CHECK(settings.at(h3::setting::kQpackBlockedStreams) == 16);
   CHECK(settings.at(h3::setting::kMaxFieldSectionSize) == 64 * 1024);
   CHECK_FALSE(t.fins.count(3));
+  // QPACK encoder (7) and decoder (11) streams carry only their type: the
+  // client advertised no table, so the encoder has nothing to send.
+  CHECK(t.rx[7] == std::vector<uint8_t>{0x02});
+  CHECK(t.rx[11] == std::vector<uint8_t>{0x03});
 
   auto frames = parse_frames(t.rx[0], 0);
   REQUIRE(frames.size() == 2);
@@ -399,8 +403,11 @@ TEST_CASE("HTTP/3 accepts valid push ID frames and a Host header", "[h3]") {
   REQUIRE(t.send(0, headers_frame({{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", "x"}}), true));
   REQUIRE(t.h3.process());
   const auto events = t.events();
-  REQUIRE_FALSE(events.empty());
-  CHECK(events[0].type == Event::Type::Headers);
+  REQUIRE(events.size() >= 2);
+  // The client's first GOAWAY is surfaced once, with its push ID.
+  CHECK(events[0].type == Event::Type::GoAway);
+  CHECK(events[0].stream_id == 8);
+  CHECK(events[1].type == Event::Type::Headers);
   CHECK_FALSE(t.h3.close_code());
 }
 
@@ -421,4 +428,152 @@ TEST_CASE("HTTP/3 ignores unknown stream types, frames and settings", "[h3]") {
   REQUIRE(t.stops.size() == 1);
   CHECK((t.stops[0].stream_id == 10 && t.stops[0].error_code == h3::code::kStreamCreationError));
   CHECK_FALSE(t.h3.close_code());
+}
+
+TEST_CASE("HTTP/3 decodes requests that use the client's dynamic table, blocking until inserts arrive", "[h3]") {
+  H3Peer t;
+  REQUIRE(t.send(2, client_control()));
+  REQUIRE(t.h3.process());
+  // RIC 1 (encoded 2), Base 1: :method GET, :scheme https, dynamic 0, :path /.
+  REQUIRE(t.send(0, h3_frame(h3::frame::kHeaders, {0x02, 0x00, 0xd1, 0xd7, 0x80, 0xc1}), true));
+  REQUIRE(t.h3.process());
+  CHECK(t.events().empty());
+  REQUIRE(t.h3.decoder());
+  CHECK(t.h3.decoder()->blocked_streams() == 1);
+  // Encoder stream: capacity 4096, insert :authority=localhost.
+  const auto inserts = cat({vi({0x02}), hex("3fe11fc0096c6f63616c686f7374")});
+  REQUIRE(t.send(6, inserts));
+  REQUIRE(t.h3.process());
+  const auto ev = t.events();
+  REQUIRE(ev.size() == 2);
+  CHECK(ev[0].type == Event::Type::Headers);
+  CHECK(ev[0].headers == kGet);
+  CHECK(ev[1].type == Event::Type::Finished);
+  t.drain();
+  CHECK(t.rx[11] == std::vector<uint8_t>{0x03, 0x80});  // Section Acknowledgment, stream 0
+}
+
+TEST_CASE("HTTP/3 cancels a blocked stream the client resets", "[h3]") {
+  H3Peer t;
+  REQUIRE(t.send(2, client_control()));
+  REQUIRE(t.h3.process());
+  REQUIRE(t.send(0, h3_frame(h3::frame::kHeaders, {0x02, 0x00, 0x80})));
+  REQUIRE(t.h3.process());
+  REQUIRE(t.p.deliver(encode({ResetStream{0, h3::code::kRequestCancelled, t.sent_off[0]}})));
+  REQUIRE(t.h3.process());
+  const auto ev = t.events();
+  REQUIRE(ev.size() == 1);
+  CHECK(ev[0].type == Event::Type::Reset);
+  CHECK(t.h3.decoder()->blocked_streams() == 0);
+  t.drain();
+  CHECK(t.rx[11] == std::vector<uint8_t>{0x03, 0x40});  // Stream Cancellation, stream 0
+}
+
+TEST_CASE("HTTP/3 responses use the dynamic table the client allows", "[h3]") {
+  H3Peer t;
+  REQUIRE(t.send(2, client_control(vi({0x01, 4096, 0x07, 16}))));
+  const std::vector<H3Header> response = {
+      {":status", "200"}, {"server", "cq-server"}, {"content-type", "text/plain; charset=utf-8"}};
+  for (uint64_t id : {0, 4, 8}) {
+    REQUIRE(t.send(id, headers_frame(kGet), true));
+    REQUIRE(t.h3.process());
+    (void)t.events();
+    REQUIRE(t.h3.send_response(id, response, true));
+  }
+  REQUIRE(t.h3.process());
+  t.drain();
+  REQUIRE(t.rx[7].size() > 4);
+  CHECK(t.rx[7][0] == 0x02);
+  h3::QpackDecoder client(4096, 16);
+  REQUIRE(client.on_encoder_stream(Bytes(t.rx[7]).subspan(1)));
+  std::vector<size_t> sizes;
+  for (uint64_t id : {0, 4, 8}) {
+    auto frames = parse_frames(t.rx[id], 0);
+    REQUIRE(frames.size() == 1);
+    sizes.push_back(frames[0].second.size());
+    auto decoded = client.decode(id, frames[0].second, 4096);
+    REQUIRE(decoded);
+    REQUIRE(*decoded);
+    CHECK(**decoded == response);
+  }
+  CHECK(sizes[2] < sizes[0]);
+  // The client's acknowledgments reach the server's encoder.
+  REQUIRE(t.send(10, cat({vi({0x03}), client.take_instructions()})));
+  REQUIRE(t.h3.process());
+  CHECK(t.h3.encoder().known_received_count() == t.h3.encoder().table().insert_count());
+  CHECK_FALSE(t.h3.close_code());
+}
+
+TEST_CASE("HTTP/3 GOAWAY keeps received requests, rejects later ones and drains", "[h3]") {
+  H3Peer t;
+  CHECK(t.h3.goaway().error() == Error::InvalidState);  // no control stream yet
+  REQUIRE(t.send(2, client_control()));
+  REQUIRE(t.send(0, headers_frame(kGet), true));
+  REQUIRE(t.h3.process());
+  CHECK(t.events().size() == 2);
+
+  REQUIRE(t.h3.goaway());
+  CHECK(t.h3.goaway_id() == 4);  // the first stream not received
+  CHECK(t.h3.goaway(2).error() == Error::InvalidState);  // not a client bidi stream
+  CHECK(t.h3.goaway(8).error() == Error::InvalidState);  // may not increase
+  t.drain();
+  auto control = parse_frames(t.rx[3], 1);
+  REQUIRE(control.size() == 2);
+  CHECK(control[1].first == h3::frame::kGoaway);
+  CHECK(control[1].second == vi({4}));
+
+  // A request at the GOAWAY ID is rejected unread, but only once the client
+  // has acknowledged the GOAWAY.
+  REQUIRE(t.send(4, headers_frame(kGet), true));
+  REQUIRE(t.h3.process());
+  CHECK(t.events().empty());
+  t.drain();
+  CHECK(t.resets.empty());
+  t.p.ack_all();
+  REQUIRE(t.h3.process());
+  CHECK(t.events().empty());
+  t.drain();
+  REQUIRE(t.resets.size() == 1);
+  CHECK((t.resets[0].stream_id == 4 && t.resets[0].error_code == h3::code::kRequestRejected));
+
+  // Drained once the kept request is answered and the answer acknowledged.
+  CHECK_FALSE(t.h3.drained());
+  REQUIRE(t.h3.send_response(0, std::vector<H3Header>{{":status", "204"}}, true));
+  REQUIRE(t.h3.process());
+  CHECK_FALSE(t.h3.drained());  // still in flight
+  t.drain();
+  t.p.ack_all();
+  REQUIRE(t.h3.process());
+  CHECK(t.h3.drained());
+  t.h3.close();
+  t.drain();
+  CHECK(t.app_closes == std::vector<uint64_t>{h3::code::kNoError});
+}
+
+TEST_CASE("HTTP/3 GOAWAY drains only when every stream below its ID is done", "[h3]") {
+  H3Peer t;
+  REQUIRE(t.send(2, client_control()));
+  // Stream 4 arrives first; stream 0 is still in flight.
+  REQUIRE(t.send(4, headers_frame(kGet), true));
+  REQUIRE(t.h3.process());
+  (void)t.events();
+  REQUIRE(t.h3.goaway());
+  CHECK(t.h3.goaway_id() == 8);
+  REQUIRE(t.h3.send_response(4, std::vector<H3Header>{{":status", "204"}}, true));
+  REQUIRE(t.h3.process());
+  CHECK_FALSE(t.h3.drained());
+  REQUIRE(t.send(0, headers_frame(kGet), true));
+  REQUIRE(t.h3.process());
+  const auto ev = t.events();
+  REQUIRE_FALSE(ev.empty());
+  CHECK(ev[0].stream_id == 0);  // below the GOAWAY ID: processed
+  REQUIRE(t.h3.send_response(0, std::vector<H3Header>{{":status", "204"}}, true));
+  REQUIRE(t.h3.process());
+  t.drain();
+  t.p.ack_all();
+  REQUIRE(t.h3.process());
+  CHECK(t.h3.drained());
+  // A lower GOAWAY is allowed.
+  REQUIRE(t.h3.goaway(0));
+  CHECK(t.h3.goaway_id() == 0);
 }

@@ -36,6 +36,8 @@ Intentional behavior differences that are not defects are listed in
 | D24 | Low | Connection | Reserved header bits, empty packets, ACKs of unsent packets and RETIRE_CONNECTION_ID are not checked |
 | D25 | Medium | TLS driver | A TLS KeyUpdate (or any post-handshake message) in 1-RTT is skipped instead of failing the connection |
 | D26 | Low | HTTP/3 | Push-ID frames and QPACK decoder-stream instructions are not validated |
+| D27 | High | QPACK | The dynamic table breaks RFC 9204 synchronization: unsafe eviction, ignored blocked-stream limit, wrong MaxEntries, no acknowledgments, split instructions fail |
+| D28 | Medium | HTTP/3 | `sendGoAway` does not stop the server processing requests at or above the GOAWAY ID |
 
 ## D1. ServerHello random comes from the clock
 
@@ -650,9 +652,94 @@ control stream, and validate decoder-stream instructions against the
 encoder's state.
 
 **cpp-quiche:** `on_control_frame` and `on_decoder_stream` raise those
-errors. With no dynamic table, only Stream Cancellation is valid on the
-decoder stream. Covered by the "connection errors follow RFC 9114 and RFC
+errors. Decoder-stream instructions are checked against the encoder's
+state (D27). Covered by the "connection errors follow RFC 9114 and RFC
 9204" test.
+
+## D27. QPACK dynamic table out of sync with the peer
+
+**Location:** `lib/src/qpack.dart` (`QpackEncoder.encode` lines 141-245,
+`QpackEncoder.decoderStream` lines 116-135, `QpackDecoder` lines 347-567,
+`_DynamicTable` lines 577-674) and `lib/src/h3_connection.dart` lines
+858-872 and 934-945.
+
+- **Unsafe eviction (encoder).** `_DynamicTable.insert` evicts the oldest
+  entries whenever a new one needs room. Nothing checks whether the decoder
+  has acknowledged them or whether a field section still in flight refers to
+  them. RFC 9204 section 2.1.1 forbids both: the peer may then decode a
+  response against an entry it has already evicted, a
+  QPACK_DECOMPRESSION_FAILED connection error.
+- **Blocked-stream limit ignored (encoder).** `encode` inserts fields and
+  references them in the same field section, so the section blocks until the
+  encoder stream arrives. This happens even when the peer's
+  SETTINGS_QPACK_BLOCKED_STREAMS is 0, which RFC 9204 section 2.1.2 forbids.
+  aioquic and Chrome advertise non-zero limits, so this shows up with
+  clients that allow none.
+- **Wrong MaxEntries (both).** The Required Insert Count is encoded and
+  decoded modulo `2 * capacity / 32` using the *current* table capacity.
+  Section 4.5.1.1 uses the maximum capacity from SETTINGS. Whenever the two
+  differ (Dart sets its encoder capacity to the smaller of both endpoints'
+  limits), the peer reconstructs a different Required Insert Count.
+- **No acknowledgments (decoder).** The decoder sends Insert Count
+  Increments but never Section Acknowledgment (section 4.4.1, a MUST) or
+  Stream Cancellation (section 4.4.2). The peer's encoder can never evict an
+  entry it has referenced, so its table fills and compression stops.
+- **Decoder-stream input dropped (encoder).** `decoderStream` parses and
+  discards instructions, so the encoder never learns what the peer has
+  received (D26 covers the missing validation).
+- **Split instructions fail.** `h3_connection.dart` passes the encoder- and
+  decoder-stream bytes read so far to `control()`/`decoderStream()` and then
+  clears the buffer. An instruction split across QUIC packets makes
+  `decodeInt`/`getBytes` throw `BufferTooShortError` after the earlier
+  instructions were applied, and the rest is lost.
+- **Reference checks (decoder).** Dynamic references are only checked to be
+  present in the table, not to be below the Required Insert Count (section
+  2.2.3), and a negative Base (sign bit with Delta Base >= Required Insert
+  Count) is not rejected (section 4.5.1.2).
+
+**Impact:** with a peer that uses the dynamic table, headers can be decoded
+against the wrong entries or fail with a connection error. The failure
+depends on timing (eviction order, packet boundaries, loss), so it is
+intermittent in production.
+
+**Suggested fix:** track unacknowledged field sections per stream with
+their lowest referenced entry; evict only entries below both the Known
+Received Count and those references; respect the peer's blocked-stream
+limit; compute MaxEntries from SETTINGS; buffer split instructions; emit
+Section Acknowledgment and Stream Cancellation.
+
+**cpp-quiche:** `QpackEncoder` and `QpackDecoder` (in `cq/h3/qpack.h`) do
+all of this. The encoder also keeps a draining index (section 2.1.1.1), so
+that busy entries do not stop eviction, and inserts a field the second time
+it is used. Covered by the RFC 9204 Appendix B tests, an eviction test with
+delayed acknowledgments, `fuzz_qpack` modes 2 and 3, and interop: Edge's
+encoder inserts into our table, and pylsqpack decodes our responses at 30%
+loss.
+
+## D28. GOAWAY does not stop request processing
+
+**Location:** `lib/src/h3_connection.dart` `sendGoAway` (lines 553-559)
+writes a GOAWAY frame with the given ID and keeps no state.
+
+**Impact:** RFC 9114 section 5.2: a server's GOAWAY tells the client that
+requests on streams at or above the ID were not and will not be processed,
+so the client retries them on another connection. Dart keeps delivering
+those requests to the application, so a retried request (a POST, say) can
+run twice. The ID is also not checked to be a client bidirectional stream
+ID or to not increase. Nothing tells the application when the connection
+has drained.
+
+**Suggested fix:** remember the GOAWAY ID, reset later request streams with
+H3_REQUEST_REJECTED, validate the ID, and report when every request below it
+is complete.
+
+**cpp-quiche:** `ServerConnection::goaway` validates and records the ID.
+Later request streams are reset with H3_REQUEST_REJECTED, but only after the
+GOAWAY is acknowledged, because Chromium treats a rejection that arrives
+first as a failure rather than a retry. `drained()` is true once every
+request below the ID is done and its response acknowledged. Covered by the
+GOAWAY tests and the aioquic `h3-goaway`/`h3-shutdown` and Edge
+`goaway-every-4-requests` interop runs.
 
 ## Related plan items
 

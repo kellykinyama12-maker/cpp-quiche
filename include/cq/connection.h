@@ -69,6 +69,7 @@ class Connection {
   // The client's transport parameters, from the TLS handshake. Required
   // before 1-RTT stream frames are processed.
   void set_peer_transport_params(const wire::TransportParams& params);
+  const std::optional<wire::TransportParams>& peer_transport_params() const noexcept { return peer_tp_; }
   // The handshake is complete; queues HANDSHAKE_DONE (RFC 9001 section 4.1.2).
   void confirm_handshake() noexcept;
   // Closes the connection: the next send() writes CONNECTION_CLOSE with
@@ -121,6 +122,15 @@ class Connection {
   size_t sent_packets_in_flight() const noexcept { return sent_.size(); }
   const recovery::Recovery& recovery() const noexcept { return recovery_; }
   bool handshake_confirmed() const noexcept { return handshake_confirmed_; }
+  // The stream still exists: not yet complete (all data delivered and
+  // acknowledged both ways) and collected.
+  bool stream_open(uint64_t id) const noexcept { return streams_.contains(id); }
+  // Everything written to the stream so far has been acknowledged (true for
+  // a stream that no longer exists).
+  bool stream_acked(uint64_t id) const noexcept {
+    const stream::Stream* s = streams_.find(id);
+    return !s || s->send.ack_off() >= s->send.off_back();
+  }
   const tls::TlsServer* tls() const noexcept { return tls_.get(); }
   // Error code of the CONNECTION_CLOSE this endpoint sent or queued.
   std::optional<uint64_t> local_close_code() const noexcept { return local_close_code_; }

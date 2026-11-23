@@ -161,3 +161,196 @@ TEST_CASE("QPACK rejects dynamic-table references and oversized sections", "[qpa
   CHECK(decode_field_section(hex("0000510b2f696e6465782e68746d6c"), 47).error() == Error::ExcessiveLoad);
   CHECK(decode_field_section(hex("0000510b2f696e6465782e68746d6c"), 48));
 }
+
+namespace {
+
+std::vector<uint8_t> take(QpackDecoder& d) { return d.take_instructions(); }
+
+}  // namespace
+
+TEST_CASE("QPACK decoder follows the RFC 9204 B.2-B.5 dynamic table examples", "[qpack]") {
+  // The examples use a 220-byte table: MaxEntries 6.
+  QpackDecoder d(220, 16);
+
+  // B.2: Set Dynamic Table Capacity, two inserts with static name
+  // references, delivered in pieces split inside a string.
+  const auto enc = hex("3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468");
+  REQUIRE(d.on_encoder_stream(Bytes(enc).first(7)));
+  CHECK(d.insert_count() == 0);
+  REQUIRE(d.on_encoder_stream(Bytes(enc).subspan(7)));
+  CHECK(d.insert_count() == 2);
+  CHECK(d.table().size() == 106);
+  auto s4 = d.decode(4, hex("03811011"), 4096);
+  REQUIRE(s4);
+  REQUIRE(*s4);
+  CHECK(**s4 == std::vector<Header>{{":authority", "www.example.com"}, {":path", "/sample/path"}});
+  CHECK(to_hex(take(d)) == "84");  // Section Acknowledgment, stream 4
+
+  // B.3: Insert With Literal Name, acknowledged by Insert Count Increment 1.
+  REQUIRE(d.on_encoder_stream(hex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565")));
+  CHECK(d.table().size() == 160);
+  CHECK(to_hex(take(d)) == "01");
+
+  // B.4: the section on stream 8 needs the duplicate, which is delayed: the
+  // stream blocks, then is cancelled.
+  const auto s8_block = hex("050080c181");
+  auto s8 = d.decode(8, s8_block, 4096);
+  REQUIRE(s8);
+  CHECK_FALSE(*s8);
+  CHECK(d.blocked_streams() == 1);
+  d.cancel_stream(8);
+  CHECK(d.blocked_streams() == 0);
+  CHECK(to_hex(take(d)) == "48");
+  REQUIRE(d.on_encoder_stream(hex("02")));
+  CHECK(d.table().size() == 217);
+  CHECK(to_hex(take(d)) == "01");
+  // The same section on another stream now decodes.
+  auto s12 = d.decode(12, s8_block, 4096);
+  REQUIRE(s12);
+  REQUIRE(*s12);
+  CHECK(**s12 == std::vector<Header>{{":authority", "www.example.com"}, {":path", "/"}, {"custom-key", "custom-value"}});
+  CHECK(to_hex(take(d)) == "8c");
+
+  // B.5: an insert with a dynamic name reference evicts entry 0.
+  REQUIRE(d.on_encoder_stream(hex("810d637573746f6d2d76616c756532")));
+  CHECK(d.table().size() == 215);
+  CHECK(d.table().get(0) == nullptr);
+  REQUIRE(d.table().get(4));
+  CHECK(*d.table().get(4) == Header{"custom-key", "custom-value2"});
+}
+
+TEST_CASE("QPACK decoder rejects invalid instructions and references", "[qpack]") {
+  auto fresh = [] {
+    QpackDecoder d(220, 1);
+    REQUIRE(d.on_encoder_stream(hex("3fbd01c00f7777772e6578616d706c652e636f6d")));  // capacity 220, one entry
+    return d;
+  };
+  {
+    QpackDecoder d = fresh();
+    CHECK_FALSE(d.on_encoder_stream(hex("3fbe01")));  // capacity 221 > 220
+  }
+  {
+    QpackDecoder small(32, 1);
+    REQUIRE(small.on_encoder_stream(hex("3f01")));  // capacity 32
+    CHECK_FALSE(small.on_encoder_stream(hex("c10161")));  // :path=a is 38 bytes
+  }
+  {
+    QpackDecoder d = fresh();
+    CHECK_FALSE(d.on_encoder_stream(hex("8100")));  // dynamic name reference beyond the table
+  }
+  {
+    QpackDecoder d = fresh();
+    CHECK_FALSE(d.on_encoder_stream(hex("01")));  // duplicate of relative index 1: none
+  }
+  const struct {
+    const char* block;
+    const char* why;
+  } bad[] = {
+      {"020081", "reference at the Required Insert Count"},
+      {"0d00", "encoded insert count beyond 2 * MaxEntries"},
+      {"0281", "Delta Base not below the Required Insert Count with sign 1"},
+      {"020011", "post-base reference at the Required Insert Count"},
+      {"000080", "dynamic reference with Required Insert Count 0"},
+  };
+  for (const auto& c : bad) {
+    INFO(c.why);
+    QpackDecoder d = fresh();
+    CHECK_FALSE(d.decode(0, hex(c.block), 4096));
+  }
+  // One blocked stream is allowed, a second is QPACK_DECOMPRESSION_FAILED.
+  QpackDecoder d = fresh();
+  auto a = d.decode(0, hex("0300"), 4096);  // RIC 2: not yet
+  REQUIRE(a);
+  CHECK_FALSE(*a);
+  CHECK_FALSE(d.decode(4, hex("0300"), 4096));
+}
+
+TEST_CASE("QPACK encoder inserts repeated fields and the decoder follows", "[qpack]") {
+  QpackEncoder e(4096);
+  QpackDecoder d(4096, 16);
+  e.configure(4096, 16);
+  REQUIRE(d.on_encoder_stream(e.take_instructions()));
+  CHECK(d.table().capacity() == 4096);
+
+  const std::vector<Header> response = {
+      {":status", "200"}, {"server", "cq-server"}, {"content-type", "text/html; charset=utf-8"},
+      {"content-length", "1234"}, {"x-frame-options", "DENY"}};
+  std::vector<size_t> sizes;
+  for (uint64_t id = 0; id < 16; id += 4) {
+    std::vector<uint8_t> block;
+    REQUIRE(e.encode(id, response, block));
+    sizes.push_back(block.size());
+    REQUIRE(d.on_encoder_stream(e.take_instructions()));
+    auto decoded = d.decode(id, block, 4096);
+    REQUIRE(decoded);
+    REQUIRE(*decoded);
+    CHECK(**decoded == response);
+    REQUIRE(e.on_decoder_stream(d.take_instructions()));
+  }
+  // First time: literals. Second: inserted and referenced. Later: one-byte
+  // references for everything but content-length, which is never inserted.
+  CHECK(sizes[1] < sizes[0]);
+  CHECK(sizes[3] <= sizes[1]);
+  CHECK(e.table().find("content-length", std::nullopt) == std::nullopt);
+  CHECK(e.known_received_count() == e.table().insert_count());
+  CHECK(e.blocking_streams() == 0);
+}
+
+TEST_CASE("QPACK encoder respects SETTINGS_QPACK_BLOCKED_STREAMS = 0", "[qpack]") {
+  QpackEncoder e(4096);
+  e.configure(4096, 0);
+  const std::vector<Header> h = {{"server", "cq-server"}};
+  std::vector<uint8_t> b0, b1, b2;
+  REQUIRE(e.encode(0, h, b0));
+  REQUIRE(e.encode(4, h, b1));  // inserted, but referencing it could block
+  CHECK(b1[0] == 0x00);         // Required Insert Count 0
+  CHECK(e.table().insert_count() == 1);
+  REQUIRE(e.on_decoder_stream(hex("01")));  // Insert Count Increment 1
+  REQUIRE(e.encode(8, h, b2));
+  CHECK(b2 == hex("020080"));  // RIC 1, Base 1, dynamic index 0
+}
+
+TEST_CASE("QPACK encoder never evicts entries the decoder may still need", "[qpack]") {
+  // A small table, many distinct fields, and acknowledgments that lag: every
+  // section must still decode when it arrives after its inserts.
+  QpackEncoder e(256);
+  QpackDecoder d(256, 4);
+  e.configure(256, 4);
+  REQUIRE(d.on_encoder_stream(e.take_instructions()));
+  std::vector<std::vector<uint8_t>> acks;
+  for (int i = 0; i < 400; ++i) {
+    const uint64_t id = static_cast<uint64_t>(i) * 4;
+    const std::vector<Header> h = {{"x-field-" + std::to_string(i % 7), "value-" + std::to_string(i % 3)},
+                                   {"x-other", std::to_string(i % 5)}};
+    std::vector<uint8_t> block;
+    REQUIRE(e.encode(id, h, block));
+    REQUIRE(d.on_encoder_stream(e.take_instructions()));
+    auto decoded = d.decode(id, block, 4096);
+    REQUIRE(decoded);
+    REQUIRE(*decoded);
+    CHECK(**decoded == h);
+    acks.push_back(d.take_instructions());
+    // Acknowledgments arrive three sections late.
+    if (acks.size() > 3) {
+      REQUIRE(e.on_decoder_stream(acks.front()));
+      acks.erase(acks.begin());
+    }
+    CHECK(e.blocking_streams() <= 4);
+  }
+  CHECK(e.table().insert_count() > 10);
+}
+
+TEST_CASE("QPACK encoder rejects invalid decoder instructions", "[qpack]") {
+  QpackEncoder e(4096);
+  e.configure(4096, 16);
+  CHECK_FALSE(e.on_decoder_stream(hex("84")));  // Section Acknowledgment for nothing
+  QpackEncoder e2(4096);
+  e2.configure(4096, 16);
+  CHECK_FALSE(e2.on_decoder_stream(hex("00")));  // Insert Count Increment 0
+  QpackEncoder e3(4096);
+  e3.configure(4096, 16);
+  CHECK_FALSE(e3.on_decoder_stream(hex("01")));  // beyond what was inserted
+  QpackEncoder e4(4096);
+  e4.configure(4096, 16);
+  CHECK(e4.on_decoder_stream(hex("48")));  // Stream Cancellation is always fine
+}

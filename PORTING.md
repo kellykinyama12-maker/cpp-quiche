@@ -134,7 +134,8 @@ closing-state retransmission and client connections.
 
 | Area | dart_quiche | cpp-quiche | Reason |
 |---|---|---|---|
-| QPACK dynamic table | Implemented (encoder inserts after two uses) | Not used: `SETTINGS_QPACK_MAX_TABLE_CAPACITY` 0, no encoder/decoder streams opened; a peer's dynamic reference is QPACK_DECOMPRESSION_FAILED, any encoder instruction other than capacity 0 is QPACK_ENCODER_STREAM_ERROR | Smallest correct subset (RFC 9204 sections 3.2.3, 4.2); the dynamic table is later work |
+| QPACK dynamic table, decoding requests | Mirror table; Insert Count Increments only; blocked sections fail (BLOCKED_STREAMS 0 advertised); MaxEntries from the current capacity (D27) | Advertises 4096 bytes and 16 blocked streams when the client allows our encoder and decoder streams. Split instructions are buffered. Blocked sections wait unread (their data stays in flow control). Section Acknowledgment, Stream Cancellation and Insert Count Increment are sent | RFC 9204 sections 2.2, 4.3, 4.4 |
+| QPACK dynamic table, encoding responses | Inserts after two uses, evicts freely, ignores BLOCKED_STREAMS and acknowledgments (D27) | Inserts a field the second time it is used, except volatile or sensitive names (`content-length`, `date`, `set-cookie`, ...) and entries over a quarter of the table. Evicts only acknowledged, unreferenced entries, keeps a draining index (Duplicate for busy old entries), blocks at most the peer's BLOCKED_STREAMS, MaxEntries from SETTINGS. Table is the smaller of 4096 bytes and the client's limit | RFC 9204 section 2.1 |
 | Huffman decoding | 5,000-line generated nibble state machine | Code table from the same source (`tools/gen_h3_tables.py`), decoded per code length | Small table; checked against RFC 7541 Appendix C |
 | Prefix integers | Unbounded continuation loop | At most 62 bits | Malformed input cannot shift past 64 bits |
 | Stream and frame rules | Not enforced (D21) | RFC 9114 and RFC 9204 connection errors | Protocol correctness |
@@ -143,12 +144,12 @@ closing-state retransmission and client connections.
 | Header size limit | 1 MiB, not advertised | `SETTINGS_MAX_FIELD_SECTION_SIZE` (64 KiB default), advertised; larger HEADERS reset with H3_EXCESSIVE_LOAD | RFC 9114 section 4.2.2 |
 | Response body | Each `sendData` frames and buffers the whole chunk | `send_body` accepts what stream credit allows, as one DATA frame | Back-pressure (doc 23) |
 | Unknown uni stream types | Buffered | STOP_SENDING with H3_STREAM_CREATION_ERROR, data discarded | RFC 9114 section 6.2 |
-| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH from a client | Surfaced as events, unvalidated (D26) | Exactly one varint (else H3_FRAME_ERROR); MAX_PUSH_ID may not decrease, GOAWAY may not increase, CANCEL_PUSH must be within MAX_PUSH_ID (else H3_ID_ERROR); no push is sent | RFC 9114 sections 5.2, 7.1, 7.2.3, 7.2.7 |
-| QPACK decoder stream | Parsed and dropped (D26) | Only Stream Cancellation is valid without a dynamic table; anything else is QPACK_DECODER_STREAM_ERROR | RFC 9204 section 4.4 |
+| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH from a client | Surfaced as events, unvalidated (D26) | Exactly one varint (else H3_FRAME_ERROR); MAX_PUSH_ID may not decrease, GOAWAY may not increase, CANCEL_PUSH must be within MAX_PUSH_ID (else H3_ID_ERROR); no push is sent; the first GOAWAY is a `GoAway` event | RFC 9114 sections 5.2, 7.1, 7.2.3, 7.2.7 |
+| Server GOAWAY and shutdown | `sendGoAway(id)` writes the frame only (D28) | `goaway()` validates and records the ID (default: the first stream not received). Later requests are reset with H3_REQUEST_REJECTED once the GOAWAY is acknowledged. `drained()` waits for the GOAWAY, every request below the ID and their responses to be acknowledged; `close()` sends H3_NO_ERROR. `cq_server` closes drained connections 500 ms later, since Chromium drops unconsumed responses on close | RFC 9114 section 5.2 |
+| QPACK decoder stream | Parsed and dropped (D26, D27) | Section Acknowledgment, Stream Cancellation and Insert Count Increment checked against the encoder's state; anything invalid is QPACK_DECODER_STREAM_ERROR | RFC 9204 section 4.4 |
 | PRIORITY_UPDATE, extended CONNECT, HTTP datagrams, WebTransport | Surfaced as events; extended CONNECT, datagrams and WebTransport supported | PRIORITY_UPDATE ignored; the rest not yet | Q9 and later |
 
 ## Not yet ported
 
 The rest of the connection state machine (see above), CUBIC/BBR and pacing,
-path validation, the QPACK dynamic table, and WebTransport. See doc 24 phases
-Q7-Q10.
+path validation, and WebTransport. See doc 24 phases Q7-Q10.

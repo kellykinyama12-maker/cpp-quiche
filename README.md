@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-11)
+## Status (sprints 1-12)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -25,12 +25,11 @@ RFC 8448 TLS 1.3 traces).
 | QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
-| UDP server and interop (sprints 8, 10, 11) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic and Microsoft Edge, including 30% packet loss; passes all 85 h3spec conformance cases |
-| HTTP/3 and QPACK (sprint 9) | `cq/h3/connection.h`, `cq/h3/qpack.h` | Sans-I/O HTTP/3 server: control stream and SETTINGS, request streams with back-pressured bodies, RFC 9114/9204 errors; static-table QPACK with Huffman |
+| UDP server and interop (sprints 8, 10-12) | `apps/cq_server.cpp` | hq-interop and HTTP/3 server (Winsock/POSIX); interoperates with aioquic and Microsoft Edge, including 30% packet loss; passes all 85 h3spec conformance cases; GOAWAY after `--max-requests`, graceful shutdown on SIGINT/SIGTERM |
+| HTTP/3 and QPACK (sprints 9, 12) | `cq/h3/connection.h`, `cq/h3/qpack.h` | Sans-I/O HTTP/3 server: control stream and SETTINGS, request streams with back-pressured bodies, RFC 9114/9204 errors, GOAWAY and draining; QPACK with Huffman and the dynamic table in both directions (blocked streams, acknowledgments, safe eviction) |
 
-Next: curl/quiche interop, the QPACK dynamic table, GOAWAY
-and graceful shutdown, then plugging `cq::h3` into the C++ dart-apache server
-(doc 23).
+Next: curl/quiche interop, then plugging `cq::h3` into the C++ dart-apache
+server (doc 23).
 
 ## Interop
 
@@ -38,9 +37,14 @@ and graceful shutdown, then plugging `cq::h3` into the C++ dart-apache server
 the QUIC interop runner's protocol). `tools/interop_aioquic.py` runs an
 independent client, aioquic, against it: handshake, a 1 MB transfer, 20
 concurrent streams, Version Negotiation, ChaCha20, and over HTTP/3 a GET, a
-1 MB response, 20 concurrent requests and a POST body; with `--loss` the
-same transfers go through a proxy that drops that fraction of datagrams in
-each direction.
+1 MB response, 20 concurrent requests, a POST body, and 30 requests with a
+4096-byte QPACK dynamic table on both sides (pylsqpack decodes our
+dynamic-table responses). With `--loss`, the same transfers go through a
+proxy that drops that fraction of datagrams in each direction; the HTTP/3
+lossy runs use the dynamic table. With `--server` it also checks GOAWAY:
+`h3-goaway` (`cq_server --max-requests 3` sends GOAWAY 12, finishes the
+requests and closes with H3_NO_ERROR) and `h3-shutdown` (`--max-seconds 2`
+drains an open connection the same way and exits).
 
 ```powershell
 python -m venv build\interop-venv
@@ -59,8 +63,13 @@ certificate (`cq_server --cert-out FILE` plus
 `--origin-to-force-quic-on`, so nothing can fall back to TCP. A page served
 by `cq_server` fetches a small file, 1 MB, 20 files in parallel and a 100 kB
 POST, checks the content and that every resource used `h3`. Edge's net-log
-for the localhost sessions is then checked for errors. With `--loss`, the
-page also runs through a dropping proxy.
+for the localhost sessions is then checked for errors. The page also loads
+from a `cq_server --max-requests 4`, so Edge moves to a new connection after
+every GOAWAY. Those fetches run one at a time: when a GOAWAY lands in a
+burst, Chromium can fail a fetch it had just bound to that connection
+without sending it. With `--loss`, the page also runs through a dropping
+proxy. Chrome's encoder uses our dynamic table (`cq_server` logs the QPACK
+insert counts per connection).
 
 ```powershell
 build\interop-venv\Scripts\python.exe tools\interop_edge.py --server build\mingw-release\cq_server.exe --loss 0.1

@@ -127,6 +127,11 @@ class StreamMap {
   void collect(uint64_t id);
   bool is_collected(uint64_t id) const noexcept;
   size_t size() const noexcept { return streams_.size(); }
+  bool contains(uint64_t id) const noexcept { return streams_.contains(id); }
+  const Stream* find(uint64_t id) const noexcept {
+    auto it = streams_.find(id);
+    return it == streams_.end() ? nullptr : it->second.get();
+  }
 
  private:
   struct Key {
