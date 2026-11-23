@@ -26,6 +26,9 @@ Intentional behavior differences that are not defects are listed in
 | D14 | High | Recovery | The congestion window is computed but never limits sending |
 | D15 | Medium | Recovery | ACK Delay is used raw, ignoring `ack_delay_exponent` |
 | D16 | Low | Recovery | RTT and loss timers use the wall clock (`DateTime.now()`) |
+| D17 | Low | Connection | The anti-amplification check can be overrun by one datagram |
+| D18 | Medium | Connection | Connection-ID transport parameters are never validated |
+| D19 | Medium | Connection | Initial keys are discarded late, Handshake keys never, and recovery is not told |
 
 ## D1. ServerHello random comes from the clock
 
@@ -387,6 +390,81 @@ time, which is the testability issue already noted in doc 24.
 **cpp-quiche:** all times are `std::chrono::steady_clock::time_point` values
 passed in by the caller (`recv`, `send`, `on_timeout`), so tests drive time
 explicitly.
+
+## D17. Anti-amplification limit overrun by a datagram
+
+**Location:** `lib/src/connection.dart`, `send`, lines 1057-1067.
+
+```dart
+if (isServer && !_addressValidated &&
+    _bytesSent >= kMaxAmplificationFactor * _bytesReceived) {
+  return null;
+}
+```
+
+The check runs before the packet is built, and the packet is not limited to
+the remaining allowance. With 3599 of 3600 allowed bytes sent, the next
+datagram can still be a full 1200 bytes.
+
+**Impact:** RFC 9000 section 8.1 says a server MUST NOT send more than three
+times the bytes received before the address is validated. The overrun is at
+most one datagram per send, so the amplification factor approaches 4 for a
+single-Initial attack.
+
+**Suggested fix:** cap the datagram size at `3 * bytesReceived - bytesSent`.
+
+**cpp-quiche:** `Connection::send` limits the datagram to the remaining
+allowance. The handshake test checks the bound, and `fuzz_connection_initial`
+asserts it after every datagram.
+
+## D18. Connection-ID transport parameters not validated
+
+**Location:** `lib/src/transport_params.dart` parses
+`initial_source_connection_id` (line 211) and
+`original_destination_connection_id`; `lib/src/tls_driver.dart` and
+`connection.dart` never compare them with the connection IDs in the packet
+headers. `originalDestinationConnectionId` (connection.dart line 547) is only
+a getter.
+
+**Impact:** RFC 9000 section 7.3 requires both endpoints to check that
+`initial_source_connection_id` matches the Source Connection ID of the
+peer's first Initial, and the client to check `original_destination_connection_id`,
+closing with TRANSPORT_PARAMETER_ERROR otherwise. Without the check an
+attacker that can inject or modify packets can change connection IDs during
+the handshake without detection; this check is what authenticates them.
+
+**Suggested fix:** compare after the handshake completes and close with
+`TRANSPORT_PARAMETER_ERROR` (0x08) on mismatch or absence.
+
+**cpp-quiche:** the server checks the client's `initial_source_connection_id`
+once TLS completes; covered by the "initial_source_connection_id is wrong"
+test. (The client side is not ported yet.)
+
+## D19. Key discard is late and leaves recovery state behind
+
+**Location:** `lib/src/tls_driver.dart` lines 286 and 769 call
+`conn.spaces.dropEpochState(Epoch.initial)` (`pkt_num_space_map.dart` lines
+31-34) after the client Finished is verified. Nothing drops the Handshake
+epoch, and `LegacyRecovery.onPktNumSpaceDiscarded`
+(`legacy_recovery.dart` line 419) has no caller.
+
+**Impact:**
+
+- RFC 9001 section 4.9.1: a server MUST discard Initial keys when it first
+  processes a Handshake packet. Dart keeps them until the handshake
+  completes, so forged Initial packets keep being processed meanwhile.
+- RFC 9001 section 4.9.2: Handshake keys are discarded when the handshake is
+  confirmed. Dart keeps them for the life of the connection.
+- Recovery is never told, so Initial packets still counted in flight stay in
+  `bytesInFlight` and keep an Initial PTO armed for a space that can no
+  longer send (`send` returns null once `cryptoSeal` is cleared).
+
+**Suggested fix:** drop Initial state on the first Handshake packet, drop
+Handshake state on confirmation, and call `onPktNumSpaceDiscarded` each time.
+
+**cpp-quiche:** `discard_initial` runs on the first Handshake packet and
+`discard_handshake` at confirmation; both call
+`Recovery::discard_space`, and later packets for those spaces are dropped.
 
 ## Related plan items
 

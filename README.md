@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-6)
+## Status (sprints 1-7)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -22,12 +22,12 @@ RFC 8448 TLS 1.3 traces).
 | Signatures, X25519, transcript hash | `cq/crypto/signature.h`, `cq/crypto/crypto.h` | ECDSA P-256 and RSA-PSS tested (P-384 implemented, untested); self-signed test certificates |
 | TLS 1.3 handshake (sprint 2) | `cq/tls/server.h`, `cq/tls/client.h` | Sans-I/O; full 1-RTT handshake; RFC 8448 section 3 trace passes byte for byte |
 | CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
-| QUIC connection (sprints 3, 5) | `cq/connection.h` | Server-side: Initial/Handshake receive, coalesced packets, CRYPTO delivery, ACKs; 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
+| QUIC connection (sprints 3, 5, 7) | `cq/connection.h` | Server-side: `accept()` runs the TLS 1.3 handshake (CRYPTO send/retransmit, key install and discard, transport-parameter validation, anti-amplification, Initial padding, CONNECTION_CLOSE on errors); 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 | Loss detection and congestion control (sprint 6) | `cq/recovery/recovery.h` | RFC 9002 RTT estimation, packet/time-threshold loss, PTO with probes, NewReno; drives the connection through `recv`/`send`/`on_timeout` |
 
-Next: wire `TlsServer` into `cq::Connection` for an end-to-end handshake
-(CRYPTO send and retransmission in Initial/Handshake), then Q8 HTTP/3.
+Next: a UDP server loop and interop with curl/quiche/Chrome, then Q8 HTTP/3
+(the QPACK and frame codecs can start in parallel).
 
 ## Build (Windows, WinLibs MinGW GCC)
 
@@ -63,6 +63,9 @@ toolchains ctest runs each target as `*_smoke`.
 ```powershell
 build\mingw-release\fuzz_unprotect.exe --iterations=1000000 --seed=42 fuzz\corpus\fuzz_unprotect
 ```
+
+Set `CQ_FUZZ_DUMP=path` to have the standalone driver write each input to
+`path` before running it; after a crash the file holds the failing input.
 
 ## Regenerating checked-in data
 

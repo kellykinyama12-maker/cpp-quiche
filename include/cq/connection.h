@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "cq/stream/flow_control.h"
 #include "cq/stream/stream_map.h"
 #include "cq/time.h"
+#include "cq/tls/server.h"
 #include "cq/wire/frame.h"
 #include "cq/wire/transport_params.h"
 
@@ -36,12 +38,21 @@ struct PacketNumberSpace {
   bool ack_pending = false;
 };
 
-// Server-side connection. Covers Initial/Handshake packet handling, 1-RTT
-// packets with streams and flow control, acknowledgements, loss detection and
-// NewReno congestion control (RFC 9002). 0-RTT, Retry, key update, migration
-// and client connections are not implemented.
+// Server-side connection. Covers Initial/Handshake packet handling, the TLS
+// 1.3 handshake (accept()), 1-RTT packets with streams and flow control,
+// acknowledgements, loss detection and NewReno congestion control (RFC 9002).
+// 0-RTT, Retry, key update, migration and client connections are not
+// implemented.
 class Connection {
  public:
+  // A server connection that runs the TLS handshake itself. `tls_config` must
+  // outlive the connection. The original destination and initial source
+  // connection IDs are added to `local_params` (RFC 9000 section 7.3).
+  static Result<Connection> accept(uint32_t version, Bytes original_dcid, Bytes local_scid,
+                                   const tls::ServerConfig& tls_config, const wire::TransportParams& local_params,
+                                   tls::RandomSource rng = {});
+  // A connection without TLS: the caller installs keys and peer transport
+  // parameters, and consumes CRYPTO data with take_crypto(). Used by tests.
   static Result<Connection> server(uint32_t version, Bytes original_dcid, Bytes local_scid,
                                    const wire::TransportParams& local_params = {});
 
@@ -72,8 +83,9 @@ class Connection {
   std::optional<Instant> next_timeout() const noexcept { return recovery_.loss_detection_timer(); }
   void on_timeout(Instant now);
 
-  // Writes one datagram: pending Initial/Handshake ACKs, then a 1-RTT packet
-  // with ACK, control and STREAM frames. Error::Done when nothing is pending.
+  // Writes one datagram: pending Initial/Handshake packets (ACK, CRYPTO,
+  // probes), then a 1-RTT packet with ACK, control and STREAM frames, or a
+  // CONNECTION_CLOSE after a fatal error. Error::Done when nothing is pending.
   Result<size_t> send(MutBytes out, Instant now);
   // Writes pending Initial/Handshake ACK-only packets only.
   Result<size_t> send_acknowledgements(MutBytes out);
@@ -103,6 +115,11 @@ class Connection {
   uint64_t tx_data() const noexcept { return tx_data_; }
   size_t sent_packets_in_flight() const noexcept { return sent_.size(); }
   const recovery::Recovery& recovery() const noexcept { return recovery_; }
+  bool handshake_confirmed() const noexcept { return handshake_confirmed_; }
+  const tls::TlsServer* tls() const noexcept { return tls_.get(); }
+  // Error code of the CONNECTION_CLOSE this endpoint sent or queued.
+  std::optional<uint64_t> local_close_code() const noexcept { return local_close_code_; }
+  bool address_validated() const noexcept { return address_validated_; }
   bool closed() const noexcept { return closed_; }
 
  private:
@@ -127,8 +144,20 @@ class Connection {
   Connection(uint32_t version, ConnectionId original_dcid, ConnectionId local_scid,
              crypto::InitialKeys initial_keys, const wire::TransportParams& local_params) noexcept;
 
+  Result<size_t> recv_packets(MutBytes datagram, size_t datagram_size, Instant now);
   Status process_packet(MutBytes packet, wire::Header header, PacketNumberSpace& space,
-                        const crypto::DirectionalKeys& keys, EncryptionLevel level);
+                        const crypto::DirectionalKeys& keys, EncryptionLevel level, Instant now);
+  Status apply_long_frames(Bytes plaintext, const wire::Header& header, PacketNumberSpace& space,
+                           EncryptionLevel level, Instant now);
+  // Feeds received CRYPTO data to TLS, installs keys, queues TLS output and
+  // completes the handshake.
+  Status drive_tls(Instant now);
+  // Queues CONNECTION_CLOSE for a fatal error and returns it.
+  std::unexpected<Error> fail_connection(Error e);
+  void discard_initial(Instant now);
+  void discard_handshake(Instant now);
+  void on_crypto_acked(size_t level, uint64_t pn);
+  void on_crypto_lost(size_t level, uint64_t pn, bool keep_record);
   Status process_application_packet(MutBytes packet, wire::Header header, Instant now);
   Status on_frame(const wire::Frame& frame, Instant now);
   Status on_application_ack(const wire::Ack& ack, Instant now);
@@ -145,9 +174,13 @@ class Connection {
   void update_stream_sets(stream::Stream& s);
   void maybe_collect(stream::Stream& s);
 
-  Result<size_t> write_ack(PacketNumberSpace& space, wire::PacketType type,
-                           const crypto::DirectionalKeys& keys, MutBytes out);
+  // Initial or Handshake packet with ACK, CRYPTO and a probe PING. Returns 0
+  // when there is nothing to send at that level.
+  Result<size_t> write_long(EncryptionLevel level, MutBytes out, Instant now, bool ack_only);
   Result<size_t> write_application(MutBytes out, Instant now);
+  Result<size_t> write_close(MutBytes out);
+  Result<size_t> seal_packet(wire::PacketType type, PacketNumberSpace& space, const crypto::DirectionalKeys& keys,
+                             Bytes frames, MutBytes out);
 
   static constexpr size_t kMaxPendingCrypto = 64 * 1024;
   static constexpr size_t kMaxDatagramSize = 1200;
@@ -179,6 +212,21 @@ class Connection {
   std::map<uint64_t, SentPacket> sent_;
   std::deque<std::array<uint8_t, 8>> path_responses_;
   recovery::Recovery recovery_{kMaxDatagramSize};
+
+  // TLS (accept() only) and the server's CRYPTO streams for Initial and
+  // Handshake, with the chunks each ack-eliciting packet carried.
+  std::unique_ptr<tls::TlsServer> tls_;
+  std::array<stream::SendBuf, 2> crypto_send_;
+  std::array<std::map<uint64_t, std::vector<std::pair<uint64_t, size_t>>>, 2> crypto_sent_;
+  bool initial_discarded_ = false;
+  bool handshake_discarded_ = false;
+  // Anti-amplification (RFC 9000 section 8.1): until the client's address is
+  // validated, at most three times the bytes received may be sent.
+  bool address_validated_ = false;
+  uint64_t bytes_received_ = 0;
+  uint64_t bytes_sent_ = 0;
+  std::optional<uint64_t> local_close_code_;
+  bool close_pending_ = false;
   bool max_data_pending_ = false;
   bool max_streams_bidi_pending_ = false;
   bool max_streams_uni_pending_ = false;

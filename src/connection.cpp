@@ -45,7 +45,9 @@ Connection::Connection(uint32_t version, ConnectionId original_dcid, ConnectionI
       initial_keys_(std::move(initial_keys)),
       local_tp_(local_params),
       streams_(local_params.initial_max_streams_bidi, local_params.initial_max_streams_uni),
-      conn_fc_(local_params.initial_max_data, local_params.initial_max_data, local_params.initial_max_data) {}
+      conn_fc_(local_params.initial_max_data, local_params.initial_max_data, local_params.initial_max_data) {
+  for (stream::SendBuf& b : crypto_send_) b.update_max_data(kMaxVarint);
+}
 
 Result<Connection> Connection::server(uint32_t version, Bytes original_dcid, Bytes local_scid,
                                       const wire::TransportParams& local_params) {
@@ -53,7 +55,28 @@ Result<Connection> Connection::server(uint32_t version, Bytes original_dcid, Byt
   CQ_TRY(auto odcid, ConnectionId::from(original_dcid));
   CQ_TRY(auto scid, ConnectionId::from(local_scid));
   CQ_TRY(auto keys, crypto::derive_initial_keys(version, original_dcid, true));
-  return Connection(version, odcid, scid, std::move(keys), local_params);
+  Connection c(version, odcid, scid, std::move(keys), local_params);
+  // Without TLS the caller manages address validation and key lifetimes.
+  c.address_validated_ = true;
+  return c;
+}
+
+Result<Connection> Connection::accept(uint32_t version, Bytes original_dcid, Bytes local_scid,
+                                      const tls::ServerConfig& tls_config, const wire::TransportParams& local_params,
+                                      tls::RandomSource rng) {
+  if (!version_is_supported(version)) return fail(Error::InvalidVersion);
+  CQ_TRY(auto odcid, ConnectionId::from(original_dcid));
+  CQ_TRY(auto scid, ConnectionId::from(local_scid));
+  CQ_TRY(auto keys, crypto::derive_initial_keys(version, original_dcid, true));
+  wire::TransportParams tp = local_params;
+  tp.original_destination_connection_id = odcid;
+  tp.initial_source_connection_id = scid;
+  std::vector<uint8_t> encoded(1024);
+  CQ_TRY(const size_t n, wire::encode_transport_params(tp, true, encoded));
+  encoded.resize(n);
+  Connection c(version, odcid, scid, std::move(keys), tp);
+  c.tls_ = std::make_unique<tls::TlsServer>(tls_config, std::move(encoded), rng);
+  return c;
 }
 
 Status Connection::install_handshake_secrets(crypto::Algorithm algorithm, Bytes client_secret,
@@ -102,7 +125,24 @@ void Connection::confirm_handshake() noexcept {
 
 Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
   if (datagram.empty()) return fail(Error::InvalidPacket);
+  // Closing or draining: nothing more is processed (RFC 9000 section 10.2).
+  if (closed_ || close_pending_) return fail(Error::Done);
+  bytes_received_ += datagram.size();
+  size_t total = 0;
+  // TLS may install keys while the datagram is processed, so a packet the
+  // first pass stopped at is retried once its keys exist.
+  for (int round = 0; round < 3 && total < datagram.size(); ++round) {
+    auto n = recv_packets(datagram.subspan(total), datagram.size(), now);
+    if (!n) {
+      if (total != 0 && !close_pending_) break;
+      return n;
+    }
+    total += *n;
+  }
+  return total;
+}
 
+Result<size_t> Connection::recv_packets(MutBytes datagram, size_t datagram_size, Instant now) {
   size_t process_end = 0;
   size_t offset = 0;
   std::optional<ConnectionId> candidate_peer_scid = peer_scid_;
@@ -127,7 +167,9 @@ Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
     if (!packet_number_space_type(header.type)) return fail(Error::InvalidState);
     if (header.version != version_) return fail(Error::InvalidVersion);
     if (header.type == wire::PacketType::Initial) {
-      if (saw_handshake || header.dcid != original_dcid_) return fail(Error::InvalidPacket);
+      // After the server's first Initial the client uses the server's CID.
+      if (saw_handshake || (header.dcid != original_dcid_ && header.dcid != local_scid_))
+        return fail(Error::InvalidPacket);
       saw_initial = true;
     } else {
       if (header.dcid != local_scid_ || !candidate_peer_scid) return fail(Error::InvalidPacket);
@@ -136,7 +178,7 @@ Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
     if (candidate_peer_scid && header.scid != *candidate_peer_scid) return fail(Error::InvalidPacket);
     if (!candidate_peer_scid) candidate_peer_scid = header.scid;
 
-    if (header.type == wire::PacketType::Handshake && !handshake_recv_keys_) {
+    if (header.type == wire::PacketType::Handshake && !handshake_discarded_ && !handshake_recv_keys_) {
       if (process_end == 0) return fail(Error::InvalidState);
       break;
     }
@@ -148,7 +190,7 @@ Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
   }
 
   if (process_end == 0) return fail(Error::InvalidPacket);
-  if (saw_initial && datagram.size() < kInitialMinDatagramSize) return fail(Error::InvalidPacket);
+  if (saw_initial && datagram_size < kInitialMinDatagramSize) return fail(Error::InvalidPacket);
 
   offset = 0;
   while (offset < process_end) {
@@ -161,26 +203,48 @@ Result<size_t> Connection::recv(MutBytes datagram, Instant now) {
     }
     const size_t packet_len = header.pn_offset + static_cast<size_t>(header.length);
     MutBytes packet = remaining.first(packet_len);
-    if (header.type == wire::PacketType::Initial) {
-      CQ_CHECK(process_packet(packet, std::move(header), initial_space_, initial_keys_.open,
-                              EncryptionLevel::Initial));
-    } else {
-      CQ_CHECK(process_packet(packet, std::move(header), handshake_space_, *handshake_recv_keys_,
-                              EncryptionLevel::Handshake));
-    }
     offset += packet_len;
+    // Packets for discarded keys are dropped (RFC 9001 section 4.9).
+    if (header.type == wire::PacketType::Initial) {
+      if (initial_discarded_) continue;
+      CQ_CHECK(process_packet(packet, std::move(header), initial_space_, initial_keys_.open,
+                              EncryptionLevel::Initial, now));
+    } else {
+      if (handshake_discarded_) continue;
+      CQ_CHECK(process_packet(packet, std::move(header), handshake_space_, *handshake_recv_keys_,
+                              EncryptionLevel::Handshake, now));
+      if (tls_) {
+        // RFC 9000 section 8.1: a Handshake packet validates the client's
+        // address; RFC 9001 section 4.9.1: the server then drops Initial keys.
+        address_validated_ = true;
+        if (!initial_discarded_) discard_initial(now);
+      }
+    }
+    // Handshake messages are handed to TLS packet by packet, so 1-RTT data
+    // coalesced behind the client Finished sees the completed handshake.
+    CQ_CHECK(drive_tls(now));
   }
   return process_end;
 }
 
 Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNumberSpace& space,
-                                  const crypto::DirectionalKeys& keys, EncryptionLevel level) {
+                                  const crypto::DirectionalKeys& keys, EncryptionLevel level, Instant now) {
   const uint64_t largest = space.received_packets.largest().value_or(0);
   CQ_CHECK(crypto::unprotect_header(packet, header, keys.hp, largest));
   if (header.pkt_num > kMaxVarint) return fail(Error::InvalidPacket);
   CQ_TRY(auto plaintext, crypto::open_payload(packet, header, keys.packet));
+  // The client's CID is known once an Initial authenticates, so a
+  // CONNECTION_CLOSE for a bad frame in it can be addressed.
+  if (level == EncryptionLevel::Initial && !peer_scid_) peer_scid_ = header.scid;
+  // Past authentication, any error is the peer's protocol error.
+  if (auto s = apply_long_frames(Bytes(plaintext.data(), plaintext.size()), header, space, level, now); !s)
+    return fail_connection(s.error());
+  return {};
+}
 
-  Reader reader(Bytes(plaintext.data(), plaintext.size()));
+Status Connection::apply_long_frames(Bytes plaintext, const wire::Header& header, PacketNumberSpace& space,
+                                     EncryptionLevel level, Instant now) {
+  Reader reader(plaintext);
   bool ack_eliciting = false;
   bool connection_close = false;
   const bool duplicate = space.received_packets.contains(header.pkt_num);
@@ -213,7 +277,9 @@ Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNu
     return {};
   }
 
-  Reader copy_reader(Bytes(plaintext.data(), plaintext.size()));
+  const size_t idx = level == EncryptionLevel::Initial ? 0 : 1;
+  const auto rspace = level == EncryptionLevel::Initial ? recovery::Space::Initial : recovery::Space::Handshake;
+  Reader copy_reader(plaintext);
   while (copy_reader.remaining() != 0) {
     CQ_TRY(auto frame, wire::parse_frame(copy_reader, header.type));
     if (const auto* crypto = std::get_if<wire::Crypto>(&frame); crypto && !crypto->data.empty()) {
@@ -222,6 +288,13 @@ Status Connection::process_packet(MutBytes packet, wire::Header header, PacketNu
       data.offset = crypto->offset;
       data.data.assign(crypto->data.begin(), crypto->data.end());
       crypto_data_.push_back(std::move(data));
+    } else if (const auto* ack = std::get_if<wire::Ack>(&frame)) {
+      // ACK Delay is ignored in Initial and Handshake (RFC 9002 section 5.3).
+      RangeSet acked(SIZE_MAX);
+      CQ_CHECK(ack->ranges(acked));
+      const auto outcome = recovery_.on_ack_received(rspace, acked, Duration{0}, now);
+      for (uint64_t pn : outcome.acked) on_crypto_acked(idx, pn);
+      for (uint64_t pn : outcome.lost) on_crypto_lost(idx, pn, false);
     }
   }
 
@@ -248,15 +321,96 @@ Status Connection::process_application_packet(MutBytes packet, wire::Header head
   Reader reader(Bytes(plaintext.data(), plaintext.size()));
   bool ack_eliciting = false;
   while (reader.remaining() != 0) {
-    CQ_TRY(auto frame, wire::parse_frame(reader, wire::PacketType::Short));
-    ack_eliciting = ack_eliciting || wire::is_ack_eliciting(frame);
-    CQ_CHECK(on_frame(frame, now));
+    auto frame = wire::parse_frame(reader, wire::PacketType::Short);
+    if (!frame) return fail_connection(frame.error());
+    ack_eliciting = ack_eliciting || wire::is_ack_eliciting(*frame);
+    if (auto s = on_frame(*frame, now); !s) return fail_connection(s.error());
   }
   space.received_packets.insert(header.pkt_num, header.pkt_num + 1);
   space.ack_pending = space.ack_pending || ack_eliciting;
   return {};
 }
 
+// ---- TLS ----------------------------------------------------------------------------
+
+std::unexpected<Error> Connection::fail_connection(Error e) {
+  if (!close_pending_ && !closed_ && !local_close_code_) {
+    uint64_t code = transport_error_code(e);
+    if (e == Error::TlsAlert && tls_ && tls_->alert()) code = tls::crypto_error_code(*tls_->alert());
+    local_close_code_ = code;
+    close_pending_ = true;
+  }
+  return std::unexpected(e);
+}
+
+Status Connection::drive_tls(Instant now) {
+  if (!tls_ || close_pending_ || closed_) return {};
+  while (auto c = take_crypto()) {
+    const auto level = c->level == EncryptionLevel::Initial     ? tls::Level::Initial
+                       : c->level == EncryptionLevel::Handshake ? tls::Level::Handshake
+                                                                : tls::Level::OneRtt;
+    if (auto s = tls_->on_crypto(level, c->offset, c->data); !s) return fail_connection(s.error());
+  }
+  while (auto secrets = tls_->take_secrets()) {
+    const Status s = secrets->level == tls::Level::Handshake
+                         ? install_handshake_secrets(secrets->algorithm, secrets->client.bytes(), secrets->server.bytes())
+                         : install_application_secrets(secrets->algorithm, secrets->client.bytes(),
+                                                       secrets->server.bytes());
+    if (!s) return fail_connection(s.error());
+  }
+  for (size_t i = 0; i < crypto_send_.size(); ++i) {
+    const auto data = tls_->take_crypto(static_cast<tls::Level>(i));
+    if (data.empty()) continue;
+    auto n = crypto_send_[i].write(data, false);
+    if (!n || *n != data.size()) return fail_connection(Error::CryptoBufferExceeded);
+  }
+  if (tls_->handshake_complete() && !handshake_confirmed_) {
+    // RFC 9000 section 7.3: the client's initial_source_connection_id must
+    // match the source CID of its packets.
+    const auto& raw = tls_->peer_transport_params();
+    if (!raw) return fail_connection(Error::InvalidTransportParam);
+    auto tp = wire::decode_transport_params(*raw, true);
+    if (!tp || !tp->initial_source_connection_id || !peer_scid_ ||
+        *tp->initial_source_connection_id != *peer_scid_)
+      return fail_connection(Error::InvalidTransportParam);
+    set_peer_transport_params(*tp);
+    // A server's handshake is confirmed when it completes (RFC 9001 section
+    // 4.1.2); Handshake keys are then discarded (section 4.9.2).
+    confirm_handshake();
+    discard_handshake(now);
+  }
+  return {};
+}
+
+void Connection::discard_initial(Instant now) {
+  initial_discarded_ = true;
+  recovery_.discard_space(recovery::Space::Initial, now);
+  crypto_sent_[0].clear();
+  crypto_send_[0] = stream::SendBuf(kMaxVarint);
+  initial_space_.ack_pending = false;
+}
+
+void Connection::discard_handshake(Instant now) {
+  handshake_discarded_ = true;
+  recovery_.discard_space(recovery::Space::Handshake, now);
+  crypto_sent_[1].clear();
+  crypto_send_[1] = stream::SendBuf(kMaxVarint);
+  handshake_space_.ack_pending = false;
+}
+
+void Connection::on_crypto_acked(size_t level, uint64_t pn) {
+  auto it = crypto_sent_[level].find(pn);
+  if (it == crypto_sent_[level].end()) return;
+  for (const auto& [off, len] : it->second) crypto_send_[level].ack(off, len, false);
+  crypto_sent_[level].erase(it);
+}
+
+void Connection::on_crypto_lost(size_t level, uint64_t pn, bool keep_record) {
+  auto it = crypto_sent_[level].find(pn);
+  if (it == crypto_sent_[level].end()) return;
+  for (const auto& [off, len] : it->second) crypto_send_[level].retransmit(off, len, false);
+  if (!keep_record) crypto_sent_[level].erase(it);
+}
 Status Connection::queue_crypto(EncryptionLevel level, const wire::Crypto& frame) {
   if (frame.data.empty()) return {};
   if (frame.data.size() > kMaxPendingCrypto - pending_crypto_bytes_) return fail(Error::CryptoBufferExceeded);
@@ -431,7 +585,13 @@ void Connection::on_packet_lost(uint64_t packet_number) {
 
 void Connection::on_timeout(Instant now) {
   const auto outcome = recovery_.on_timeout(now);
-  if (!outcome || outcome->space != recovery::Space::Application) return;
+  if (!outcome) return;
+  if (outcome->space != recovery::Space::Application) {
+    const size_t idx = outcome->space == recovery::Space::Initial ? 0 : 1;
+    for (uint64_t pn : outcome->lost) on_crypto_lost(idx, pn, false);
+    for (uint64_t pn : outcome->probes) on_crypto_lost(idx, pn, true);
+    return;
+  }
   for (uint64_t pn : outcome->lost) on_packet_lost(pn);
   for (uint64_t pn : outcome->probes) {
     if (auto it = sent_.find(pn); it != sent_.end()) requeue_stream_data(it->second);
@@ -502,52 +662,136 @@ std::optional<CryptoData> Connection::take_crypto() {
 
 // ---- Send -------------------------------------------------------------------------
 
-Result<size_t> Connection::write_ack(PacketNumberSpace& space, wire::PacketType type,
-                                     const crypto::DirectionalKeys& keys, MutBytes out) {
-  if (!space.ack_pending || !peer_scid_) return size_t{0};
-  if (space.next_send_packet_number > kMaxVarint) return fail(Error::InvalidState);
+Result<size_t> Connection::seal_packet(wire::PacketType type, PacketNumberSpace& space,
+                                       const crypto::DirectionalKeys& keys, Bytes frames, MutBytes out) {
+  if (!peer_scid_ || space.next_send_packet_number > kMaxVarint) return fail(Error::InvalidState);
+  const uint64_t pn = space.next_send_packet_number;
+  const size_t pn_len = wire::pkt_num_len(pn, space.has_largest_acked ? space.largest_acked : 0);
+  if (out.size() < crypto::kTagLen) return fail(Error::BufferTooShort);
+  wire::Header header;
+  header.type = type;
+  header.version = version_;
+  header.dcid = *peer_scid_;
+  header.scid = local_scid_;
+  header.pkt_num = pn;
+  header.pkt_num_len = pn_len;
+  Writer w(out.first(out.size() - crypto::kTagLen));
+  CQ_CHECK(wire::write_header(w, header));
+  const size_t length_off = w.offset();
+  if (type != wire::PacketType::Short) CQ_CHECK(w.zeros(2));
+  CQ_CHECK(wire::encode_pkt_num(w, pn, pn_len));
+  const size_t header_len = w.offset();
+  CQ_CHECK(w.bytes(frames));
+  size_t payload_len = frames.size();
+  if (pn_len + payload_len < 4) {
+    CQ_CHECK(w.zeros(4 - pn_len - payload_len));
+    payload_len = 4 - pn_len;
+  }
+  if (type != wire::PacketType::Short) {
+    Writer len(out.subspan(length_off, 2));
+    CQ_CHECK(len.varint_with_len(pn_len + payload_len + crypto::kTagLen, 2));
+  }
+  CQ_TRY(const size_t written, crypto::protect_packet(out, header_len, pn_len, pn, payload_len, keys.packet, keys.hp));
+  ++space.next_send_packet_number;
+  return written;
+}
 
-  const size_t ack_len = wire::ack_wire_len(space.received_packets, 0);
-  const size_t pn_len = wire::pkt_num_len(space.next_send_packet_number,
-                                          space.has_largest_acked ? space.largest_acked : 0);
-  const size_t payload_len = std::max(ack_len, pn_len < 4 ? 4 - pn_len : size_t{0});
-  const size_t protected_len = pn_len + payload_len + crypto::kTagLen;
-  const size_t packet_len = long_header_prefix_len(type, *peer_scid_, local_scid_) +
-                            varint_len(protected_len) + protected_len;
-  if (out.size() < packet_len) return fail(Error::BufferTooShort);
+Result<size_t> Connection::write_long(EncryptionLevel level, MutBytes out, Instant now, bool ack_only) {
+  const bool initial = level == EncryptionLevel::Initial;
+  const size_t idx = initial ? 0 : 1;
+  PacketNumberSpace& space = initial ? initial_space_ : handshake_space_;
+  const auto rspace = initial ? recovery::Space::Initial : recovery::Space::Handshake;
+  const auto type = initial ? wire::PacketType::Initial : wire::PacketType::Handshake;
+  if (!initial && !handshake_send_keys_) return size_t{0};
+  const crypto::DirectionalKeys& keys = initial ? initial_keys_.seal : *handshake_send_keys_;
+  stream::SendBuf& crypto = crypto_send_[idx];
+
+  const bool probing = !ack_only && recovery_.probes(rspace) != 0;
+  bool data_allowed = !ack_only && (crypto.has_pending() || probing);
+  if (!peer_scid_ || (!space.ack_pending && !data_allowed)) return size_t{0};
+  if (space.next_send_packet_number > kMaxVarint) return fail(Error::InvalidState);
+  const uint64_t pn = space.next_send_packet_number;
+  const size_t pn_len = wire::pkt_num_len(pn, space.has_largest_acked ? space.largest_acked : 0);
+  // Two-byte Length field: packets never exceed the 1200-byte datagram.
+  const size_t header_len = long_header_prefix_len(type, *peer_scid_, local_scid_) + 2 + pn_len;
+  if (out.size() < header_len + 4 + crypto::kTagLen) return fail(Error::BufferTooShort);
+  if (data_allowed && !probing) {
+    constexpr size_t kMinUsefulPayload = 32;
+    if (const uint64_t avail = recovery_.cwnd_available(); avail < out.size()) {
+      if (avail >= header_len + crypto::kTagLen + kMinUsefulPayload) {
+        out = out.first(static_cast<size_t>(avail));
+      } else {
+        data_allowed = false;
+      }
+    }
+  }
+  if (!space.ack_pending && !data_allowed) return size_t{0};
 
   wire::Header header;
   header.type = type;
   header.version = version_;
   header.dcid = *peer_scid_;
   header.scid = local_scid_;
-  header.pkt_num = space.next_send_packet_number;
+  header.pkt_num = pn;
   header.pkt_num_len = pn_len;
+  Writer w(out.first(out.size() - crypto::kTagLen));
+  CQ_CHECK(wire::write_header(w, header));
+  const size_t length_off = w.offset();
+  CQ_CHECK(w.zeros(2));
+  CQ_CHECK(wire::encode_pkt_num(w, pn, pn_len));
 
-  Writer writer(out.first(packet_len));
-  CQ_CHECK(wire::write_header(writer, header));
-  CQ_CHECK(writer.varint(protected_len));
-  CQ_CHECK(wire::encode_pkt_num(writer, header.pkt_num, pn_len));
-  const size_t header_len = writer.offset();
-  CQ_CHECK(wire::encode_ack(writer, space.received_packets, 0));
-  const size_t encoded_payload_len = writer.offset() - header_len;
-  CQ_CHECK(writer.zeros(payload_len - encoded_payload_len));
-
-  CQ_TRY(const size_t written, crypto::protect_packet(out.first(packet_len), header_len, pn_len,
-                                                       header.pkt_num, payload_len, keys.packet, keys.hp));
-  if (written != packet_len) return fail(Error::InvalidState);
+  bool ack_written = false;
+  bool ack_eliciting = false;
+  if (space.ack_pending && wire::ack_wire_len(space.received_packets, 0) <= w.remaining()) {
+    CQ_CHECK(wire::encode_ack(w, space.received_packets, 0));
+    ack_written = true;
+  }
+  std::vector<std::pair<uint64_t, size_t>> chunks;
+  while (data_allowed && crypto.has_pending()) {
+    const uint64_t off = crypto.off_front();
+    const size_t frame_header = 1 + varint_len(off) + 2;
+    if (w.remaining() <= frame_header) break;
+    const size_t room = std::min(w.remaining() - frame_header, kMaxStreamFrameData);
+    const auto chunk = crypto.emit(w.buffer().subspan(w.offset() + frame_header, room));
+    if (!chunk) break;
+    CQ_CHECK(wire::encode_crypto_header(w, chunk->offset, chunk->len));
+    CQ_CHECK(w.skip(chunk->len));
+    chunks.emplace_back(chunk->offset, chunk->len);
+    ack_eliciting = true;
+  }
+  if (probing && !ack_eliciting && w.remaining() != 0) {
+    CQ_CHECK(w.varint(0x01));  // PING
+    ack_eliciting = true;
+  }
+  size_t payload_len = w.offset() - header_len;
+  if (payload_len == 0) return size_t{0};
+  if (initial && ack_eliciting) {
+    // RFC 9000 section 14.1: datagrams with ack-eliciting Initial packets
+    // from a server are padded to at least 1200 bytes. The Initial packet
+    // itself is padded, so its Handshake flight goes in the next datagram.
+    CQ_CHECK(w.zeros(w.remaining()));
+  } else if (pn_len + payload_len < 4) {
+    CQ_CHECK(w.zeros(4 - pn_len - payload_len));
+  }
+  payload_len = w.offset() - header_len;
+  Writer len(out.subspan(length_off, 2));
+  CQ_CHECK(len.varint_with_len(pn_len + payload_len + crypto::kTagLen, 2));
+  CQ_TRY(const size_t written, crypto::protect_packet(out, header_len, pn_len, pn, payload_len, keys.packet, keys.hp));
+  if (ack_written) space.ack_pending = false;
+  if (ack_eliciting) {
+    recovery_.on_packet_sent(rspace, pn, written, !chunks.empty(), now);
+    if (probing) recovery_.on_probe_sent(rspace);
+    crypto_sent_[idx].emplace(pn, std::move(chunks));
+  }
   ++space.next_send_packet_number;
-  space.ack_pending = false;
   return written;
 }
 
 Result<size_t> Connection::send_acknowledgements(MutBytes out) {
   if (!initial_space_.ack_pending && !handshake_space_.ack_pending) return fail(Error::Done);
   size_t total = 0;
-
   if (initial_space_.ack_pending) {
-    CQ_TRY(const size_t n, write_ack(initial_space_, wire::PacketType::Initial, initial_keys_.seal,
-                                     out.subspan(total)));
+    CQ_TRY(const size_t n, write_long(EncryptionLevel::Initial, out, Instant{}, true));
     total += n;
   }
   if (handshake_space_.ack_pending) {
@@ -555,8 +799,7 @@ Result<size_t> Connection::send_acknowledgements(MutBytes out) {
       if (total != 0) return total;
       return fail(Error::InvalidState);
     }
-    auto n = write_ack(handshake_space_, wire::PacketType::Handshake, *handshake_send_keys_,
-                       out.subspan(total));
+    auto n = write_long(EncryptionLevel::Handshake, out.subspan(total), Instant{}, true);
     if (!n) {
       if (total != 0 && n.error() == Error::BufferTooShort) return total;
       return std::unexpected(n.error());
@@ -566,6 +809,20 @@ Result<size_t> Connection::send_acknowledgements(MutBytes out) {
   return total;
 }
 
+Result<size_t> Connection::write_close(MutBytes out) {
+  if (!peer_scid_) return fail(Error::Done);
+  const wire::Frame close = wire::ConnectionClose{*local_close_code_, 0, {}};
+  std::vector<uint8_t> frame(wire::wire_len(close));
+  Writer w(frame);
+  CQ_CHECK(wire::encode_frame(w, close));
+  // The highest level the peer can read (RFC 9000 section 10.2.3).
+  if (app_send_keys_ && handshake_confirmed_)
+    return seal_packet(wire::PacketType::Short, application_space_, *app_send_keys_, frame, out);
+  if (handshake_send_keys_ && !handshake_discarded_)
+    return seal_packet(wire::PacketType::Handshake, handshake_space_, *handshake_send_keys_, frame, out);
+  if (!initial_discarded_) return seal_packet(wire::PacketType::Initial, initial_space_, initial_keys_.seal, frame, out);
+  return fail(Error::Done);
+}
 Result<size_t> Connection::write_application(MutBytes out, Instant now) {
   PacketNumberSpace& space = application_space_;
   if (space.next_send_packet_number > kMaxVarint) return fail(Error::InvalidState);
@@ -738,29 +995,41 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
 }
 
 Result<size_t> Connection::send(MutBytes out, Instant now) {
+  if (closed_) return fail(Error::Done);
   size_t limit = std::min(out.size(), kMaxDatagramSize);
   if (peer_tp_) limit = static_cast<size_t>(std::min<uint64_t>(limit, peer_tp_->max_udp_payload_size));
+  if (!address_validated_) {
+    const uint64_t allowance = 3 * bytes_received_ > bytes_sent_ ? 3 * bytes_received_ - bytes_sent_ : 0;
+    limit = static_cast<size_t>(std::min<uint64_t>(limit, allowance));
+  }
   out = out.first(limit);
 
+  if (close_pending_) {
+    // One CONNECTION_CLOSE, then the connection is closed. Repeating it in
+    // response to later packets (closing state) is not implemented.
+    auto n = write_close(out);
+    close_pending_ = false;
+    closed_ = true;
+    if (!n) return n;
+    bytes_sent_ += *n;
+    return n;
+  }
+
   size_t total = 0;
-  if (initial_space_.ack_pending || handshake_space_.ack_pending) {
-    auto n = send_acknowledgements(out);
+  auto add = [&](Result<size_t> n) -> Status {
     if (n) {
       total += *n;
-    } else if (n.error() != Error::Done) {
-      return std::unexpected(n.error());
+      return {};
     }
-  }
-  if (app_send_keys_ && peer_scid_) {
-    auto n = write_application(out.subspan(total), now);
-    if (n) {
-      total += *n;
-    } else if (n.error() != Error::Done && !(n.error() == Error::BufferTooShort && total != 0)) {
-      return std::unexpected(n.error());
-    }
-  }
+    if (n.error() == Error::Done || (n.error() == Error::BufferTooShort && total != 0)) return {};
+    return std::unexpected(n.error());
+  };
+  if (!initial_discarded_) CQ_CHECK(add(write_long(EncryptionLevel::Initial, out, now, false)));
+  if (!handshake_discarded_ && handshake_send_keys_)
+    CQ_CHECK(add(write_long(EncryptionLevel::Handshake, out.subspan(total), now, false)));
+  if (app_send_keys_ && peer_scid_) CQ_CHECK(add(write_application(out.subspan(total), now)));
   if (total == 0) return fail(Error::Done);
+  bytes_sent_ += total;
   return total;
 }
-
 }  // namespace cq

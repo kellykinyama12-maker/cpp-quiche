@@ -90,6 +90,7 @@ if(CQ_BUILD_TESTS)
     tests/test_crypto_rfc.cpp
     tests/test_connection.cpp
     tests/test_connection_streams.cpp
+    tests/test_connection_handshake.cpp
     tests/test_stream.cpp
     tests/test_recovery.cpp
     tests/test_tls_rfc8448.cpp
@@ -108,7 +109,8 @@ endif()
 # ---- Fuzzing ---------------------------------------------------------------------
 if(CQ_BUILD_FUZZ)
   set(CQ_FUZZ_TARGETS fuzz_frame fuzz_packet_header fuzz_transport_params fuzz_unprotect
-                      fuzz_tls_messages fuzz_handshake_reader fuzz_recv_buf fuzz_connection_frames)
+                      fuzz_tls_messages fuzz_handshake_reader fuzz_recv_buf fuzz_connection_frames
+                      fuzz_connection_initial)
   foreach(t IN LISTS CQ_FUZZ_TARGETS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32)
       add_executable(${t} fuzz/${t}.cpp)

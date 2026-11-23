@@ -245,16 +245,43 @@ TEST_CASE("Connection enforces the connection-level receive limit (D10)", "[conn
 }
 
 TEST_CASE("Connection enforces stream limits and directions", "[connection]") {
-  auto p = make_peer(local_params(10000, 1000, 1), local_params(10000, 1000, 1));
   const auto data = pattern(4);
-  CHECK(p.deliver(encode({Stream{4, 0, data, false}})).error() == Error::StreamLimit);
-  // Server-initiated bidi stream 1 was never opened; 3 is our uni stream; the
-  // peer's uni stream 2 cannot receive STOP_SENDING.
-  CHECK(p.deliver(encode({Stream{1, 0, data, false}})).error() == Error::InvalidState);
-  CHECK(p.deliver(encode({Stream{3, 0, data, false}})).error() == Error::InvalidState);
-  CHECK(p.deliver(encode({StopSending{2, 0}})).error() == Error::InvalidState);
+  auto fresh = [] {
+    auto p = make_peer(local_params(10000, 1000, 1), local_params(10000, 1000, 1));
+    p.conn.confirm_handshake();
+    return p;
+  };
+  // Each violation is a connection error answered with CONNECTION_CLOSE
+  // carrying the RFC 9000 code: STREAM_LIMIT_ERROR, then STREAM_STATE_ERROR
+  // for server bidi stream 1 (never opened), our uni stream 3, and
+  // STOP_SENDING on the peer's uni stream 2.
+  struct Case {
+    std::vector<uint8_t> frames;
+    Error error;
+    uint64_t code;
+  };
+  const Case cases[] = {
+      {encode({Stream{4, 0, data, false}}), Error::StreamLimit, 0x04},
+      {encode({Stream{1, 0, data, false}}), Error::InvalidState, 0x05},
+      {encode({Stream{3, 0, data, false}}), Error::InvalidState, 0x05},
+      {encode({StopSending{2, 0}}), Error::InvalidState, 0x05},
+  };
+  for (const Case& c : cases) {
+    auto p = fresh();
+    CHECK(p.deliver(c.frames).error() == c.error);
+    CHECK(p.conn.local_close_code() == c.code);
+    auto close = p.pull();
+    REQUIRE(close);
+    const auto closes = close->all<ConnectionClose>();
+    REQUIRE(closes.size() == 1);
+    CHECK(closes[0].error_code == c.code);
+    CHECK(p.conn.closed());
+    CHECK_FALSE(p.pull());
+    CHECK(p.deliver(encode({Ping{}})).error() == Error::Done);
+  }
 
   // Locally opened streams are limited by the peer's MAX_STREAMS.
+  auto p = fresh();
   CHECK(p.conn.stream_send(1, data, false));
   CHECK(p.conn.stream_send(5, data, false).error() == Error::StreamLimit);
   REQUIRE(p.deliver(encode({MaxStreams{true, 2}})));

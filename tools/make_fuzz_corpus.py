@@ -89,6 +89,21 @@ def main():
         "12" "0a"          # MAX_STREAMS bidi 10
         "1a0102030405060708")) + pkt(bytes.fromhex("0200000000")))  # PATH_CHALLENGE; ACK 0
 
+    # Client Initial plaintext for accept(): (len u16, frames). The RFC 9001
+    # client Initial CRYPTO frame carries a real ClientHello (no ALPN or QUIC
+    # transport parameters, so the server answers with an alert), split in two
+    # out-of-order frames, then an ACK of the server's first packet.
+    ch = v["v1_client_crypto_frame"]
+    def init_pkt(frames):
+        return len(frames).to_bytes(2, "big") + frames
+    write("fuzz_connection_initial", "client_hello", init_pkt(ch))
+    body = ch[4:]  # CRYPTO type, offset 0, 2-byte length
+    first, second = body[:100], body[100:]
+    second_frame = bytes([0x06, 0x40, 0x64, 0x40 | (len(second) >> 8), len(second) & 0xff]) + second
+    first_frame = bytes([0x06, 0x00, 0x40, 0x64]) + first
+    write("fuzz_connection_initial", "split", init_pkt(second_frame) + init_pkt(first_frame) +
+          init_pkt(bytes.fromhex("0200000000")))
+
 
 if __name__ == "__main__":
     main()

@@ -2,7 +2,9 @@
 // (e.g. MinGW GCC). Usage:
 //   fuzz_target [--iterations=N] [--seed=S] [file-or-directory ...]
 // Every input file is replayed, then N random and mutated inputs are run.
-// A crash is reported by the process dying, as with libFuzzer.
+// A crash is reported by the process dying, as with libFuzzer. With
+// CQ_FUZZ_DUMP=path set, each input is written to `path` before it runs, so
+// the file holds the crashing input afterwards.
 
 #include <cstdint>
 #include <cstdio>
@@ -38,7 +40,18 @@ std::vector<std::vector<uint8_t>> load(const std::filesystem::path& p) {
 
 }  // namespace
 
+static const char* g_dump = nullptr;
+
+static void run_one(const uint8_t* data, size_t size) {
+  if (g_dump) {
+    std::ofstream f(g_dump, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+  }
+  LLVMFuzzerTestOneInput(data, size);
+}
+
 int main(int argc, char** argv) {
+  g_dump = std::getenv("CQ_FUZZ_DUMP");
   unsigned long long iterations = 10000;
   unsigned long long seed = 0x5eed;
   std::vector<std::vector<uint8_t>> corpus;
@@ -54,7 +67,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  for (const auto& in : corpus) LLVMFuzzerTestOneInput(in.data(), in.size());
+  for (const auto& in : corpus) run_one(in.data(), in.size());
 
   std::mt19937_64 rng(seed);
   std::vector<uint8_t> buf;
@@ -83,7 +96,7 @@ int main(int argc, char** argv) {
       buf.resize(rng() % 1500);
       for (auto& b : buf) b = static_cast<uint8_t>(rng());
     }
-    LLVMFuzzerTestOneInput(buf.data(), buf.size());
+    run_one(buf.data(), buf.size());
   }
   std::printf("ran %zu corpus inputs and %llu generated inputs\n", corpus.size(), iterations);
   return 0;

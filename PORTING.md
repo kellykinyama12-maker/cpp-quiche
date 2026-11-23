@@ -78,11 +78,19 @@ packets, then 1-RTT packets with streams and flow control.
 | NEW_CONNECTION_ID | Stored; RETIRE_CONNECTION_ID queued for `retire_prior_to` | Ignored; only the handshake CID is used | CID rotation lands with migration |
 | Datagram size | Up to `maxSendUdpPayload` (1500) with PMTU discovery | 1200 bytes, or less if the peer's `max_udp_payload_size` is lower | No PMTU discovery yet |
 | 1-RTT frame errors | Exceptions | Frames are applied as parsed; any error is a connection error | Error recovery is not needed after a fatal error |
+| TLS integration | `TlsServerDriver.poll` over the connection | `Connection::accept()` owns a `TlsServer`; CRYPTO data is handed to TLS packet by packet, so 1-RTT data coalesced behind the client Finished sees the completed handshake | Ordering within a datagram |
+| Server CRYPTO send | Per-epoch `SendBuf` CRYPTO streams | Same, retransmitted from Recovery losses and PTO probes | |
+| Initial padding | `padTo1200` helper | The server's ack-eliciting Initial packet is padded itself, so the Handshake flight goes in the next datagram | Simple and correct (RFC 9000 section 14.1); one extra datagram per handshake |
+| Anti-amplification | Checked before building a packet (D17) | Datagram size capped at the remaining 3x allowance | RFC 9000 section 8.1 |
+| Connection-ID transport parameters | Not checked (D18) | Client `initial_source_connection_id` must match its Initial SCID, else `TRANSPORT_PARAMETER_ERROR` | RFC 9000 section 7.3 |
+| Key discard | Initial at handshake completion, Handshake never, recovery not told (D19) | Initial on the first Handshake packet, Handshake on confirmation, both through `Recovery::discard_space` | RFC 9001 section 4.9 |
+| Client Initial DCID | Original DCID | Original DCID or the server's SCID (the client switches after the server's first Initial) | RFC 9000 section 7.2 |
+| Fatal errors | Exceptions; `close()` queues one CONNECTION_CLOSE at the highest keyed epoch, then drains | Frame, TLS and transport-parameter errors queue CONNECTION_CLOSE at the highest level the peer can read (TLS alerts as `0x100 + alert`); after it is sent `recv` returns `Done` | RFC 9000 section 10.2 |
 
-Initial datagrams below 1200 bytes are rejected. Not implemented yet: key
-update, 0-RTT, Retry, anti-amplification, migration, idle timeout and client
-connections. Lost CRYPTO data is not retransmitted because the server's
-Initial and Handshake packets are still ACK-only; that lands with TLS wiring.
+Initial datagrams below 1200 bytes are rejected. `Connection::server()` (no
+TLS) leaves key lifetimes and address validation to the caller, for tests.
+Not implemented yet: key update, 0-RTT, Retry, migration, idle timeout,
+closing-state retransmission and client connections.
 
 ## Recovery and congestion control (`cq/recovery/`, Q6)
 
