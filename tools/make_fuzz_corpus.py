@@ -76,6 +76,19 @@ def main():
     write("fuzz_recv_buf", "reset", b"\x00\x00\x00\x10" + stream[:16] + b"\x01\x08" + b"\x02\x00\x40\x01\x10")
     write("fuzz_recv_buf", "shutdown", b"\x00\x00\x00\x10" + stream[:16] + b"\x03" + b"\x04\x00\x10\x00\x01\x10")
 
+    # 1-RTT frames: each packet is (len u8, plaintext frames).
+    def pkt(frames):
+        return bytes([len(frames)]) + frames
+    stream0 = bytes.fromhex("0f000005") + b"hello"          # STREAM id 0, off 0, len 5, FIN
+    stream4 = bytes.fromhex("0e04004040") + bytes(range(64))  # STREAM id 4, off 0, len 64
+    write("fuzz_connection_frames", "streams", pkt(stream0) + pkt(stream4) + pkt(bytes.fromhex("01")))
+    write("fuzz_connection_frames", "control", pkt(bytes.fromhex(
+        "0500" "09"        # STOP_SENDING 0, 9
+        "040005" "05"      # RESET_STREAM 4, 5, final 5
+        "104fa0"           # MAX_DATA 4000
+        "12" "0a"          # MAX_STREAMS bidi 10
+        "1a0102030405060708")) + pkt(bytes.fromhex("0200000000")))  # PATH_CHALLENGE; ACK 0
+
 
 if __name__ == "__main__":
     main()

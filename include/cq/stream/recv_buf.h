@@ -59,6 +59,9 @@ class RecvBuf {
   bool ready() const noexcept;
   // All data up to the final size has been read.
   bool is_fin() const noexcept { return fin_off_ && *fin_off_ == off_; }
+  // The application has seen the end of the stream (FIN or reset), or
+  // stopped reading; the stream can be collected once its send side is done.
+  bool is_complete() const noexcept { return is_fin() && (drain_ || (error_ ? reset_reported_ : fin_reported_)); }
   bool almost_full() const noexcept { return !fin_off_ && fc_.should_update_max_data(); }
 
   uint64_t off() const noexcept { return off_; }

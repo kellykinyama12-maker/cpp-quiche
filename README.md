@@ -8,7 +8,7 @@ The Dart sources are the semantic reference and are never modified. The tests
 use the RFC vectors instead (RFC 9000, RFC 9001 and RFC 9369 Appendix A, and the
 RFC 8448 TLS 1.3 traces).
 
-## Status (sprints 1-4)
+## Status (sprints 1-5)
 
 | Area | Header | Notes |
 |---|---|---|
@@ -22,11 +22,12 @@ RFC 8448 TLS 1.3 traces).
 | Signatures, X25519, transcript hash | `cq/crypto/signature.h`, `cq/crypto/crypto.h` | ECDSA P-256 and RSA-PSS tested (P-384 implemented, untested); self-signed test certificates |
 | TLS 1.3 handshake (sprint 2) | `cq/tls/server.h`, `cq/tls/client.h` | Sans-I/O; full 1-RTT handshake; RFC 8448 section 3 trace passes byte for byte |
 | CRYPTO stream reassembly | `cq/tls/handshake_reader.h` | Complete messages only, bounded buffering |
-| QUIC connection packet skeleton (sprint 3) | `cq/connection.h` | Server-side Initial/Handshake receive, coalesced packet split, CRYPTO delivery, encrypted ACKs |
+| QUIC connection (sprints 3, 5) | `cq/connection.h` | Server-side: Initial/Handshake receive, coalesced packets, CRYPTO delivery, ACKs; 1-RTT packets with STREAM, RESET_STREAM, STOP_SENDING, MAX_*, HANDSHAKE_DONE, PATH_RESPONSE; connection flow control |
 | Streams and flow control (sprint 4) | `cq/stream/*.h` | `RecvBuf`, `SendBuf`, `FlowControl`, `StreamMap`: reassembly, retransmission, FIN/reset, stream limits, priority scheduling |
 
-Next: wire streams into `cq::Connection` (1-RTT packets, STREAM and
-flow-control frames), then Q6 recovery and Q4b (PSK, 0-RTT, HelloRetryRequest).
+Next: Q6 loss detection and congestion control (driving
+`Connection::on_packet_lost`), TLS-to-connection wiring for an end-to-end
+handshake, then Q8 HTTP/3.
 
 ## Build (Windows, WinLibs MinGW GCC)
 

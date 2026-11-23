@@ -48,9 +48,9 @@ class Stream {
   }
   bool is_flushable() const noexcept { return send.has_pending(); }
   bool is_complete() const noexcept {
-    if (bidi_) return recv.is_fin() && send.is_complete();
+    if (bidi_) return recv.is_complete() && send.is_complete();
     if (local_) return send.is_complete();
-    return recv.is_fin();
+    return recv.is_complete();
   }
 
   RecvBuf recv;

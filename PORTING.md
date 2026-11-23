@@ -60,14 +60,29 @@ Not yet ported in TLS: PSK resumption and 0-RTT (`resumption.dart`,
 ignores tickets), HelloRetryRequest, secp256r1 key exchange, client
 authentication, and built-in chain validation.
 
-## Connection packet skeleton (Q7, partial)
+## Connection (Q7, partial)
 
-The initial server-side `cq::Connection` slice handles coalesced Initial and
-Handshake packets, packet-number tracking, CRYPTO frame delivery, and
-immediate ACK-only replies. Initial datagrams below 1200 bytes are rejected.
-0-RTT, short-header packets, stream frames, recovery, anti-amplification,
-Retry, migration, and client connections are not implemented yet; unsupported
-packet types or frames return an explicit error.
+`cq::Connection` is server-side. It handles coalesced Initial and Handshake
+packets, then 1-RTT packets with streams and flow control.
+
+| Area | dart_quiche | cpp-quiche | Reason |
+|---|---|---|---|
+| Stream table | Private `Map<int, Stream>` (D9) | `StreamMap` with limits, initiator rule and collected IDs | RFC 9000 sections 2.1, 4.6 |
+| Frames for a collected stream | Recreate the stream (D9) | Ignored | Late retransmissions are normal |
+| Connection receive limit | Not checked (D10) | Sum of highest received offsets is checked against MAX_DATA; `FLOW_CONTROL_ERROR` past it | RFC 9000 section 4.1 |
+| Connection send credit | Every emitted byte counted, retransmissions too (D11) | Only growth of each stream's highest sent offset | RFC 9000 section 4.1 |
+| Frames for a stream that cannot exist | Accepted | `STREAM_STATE_ERROR`: STREAM/RESET_STREAM on our uni stream, STOP_SENDING/MAX_STREAM_DATA on the peer's uni stream, any frame for a server stream never opened | RFC 9000 sections 19.4-19.10 |
+| Stream collection | When both halves are done | Also waits until the application saw the FIN or reset, and any queued RESET_STREAM/STOP_SENDING was sent | The application must observe the end of every stream |
+| Lost control frames | Only lost CRYPTO and STREAM data are requeued (`send`, loss loop) | HANDSHAKE_DONE, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, RESET_STREAM and STOP_SENDING are requeued by `on_packet_lost`, with current values | RFC 9000 section 13.3 |
+| HANDSHAKE_DONE, NEW_TOKEN from a client | HANDSHAKE_DONE ignored by the server; NEW_TOKEN stored whatever the role | `PROTOCOL_VIOLATION` | RFC 9000 sections 19.7, 19.20 |
+| NEW_CONNECTION_ID | Stored; RETIRE_CONNECTION_ID queued for `retire_prior_to` | Ignored; only the handshake CID is used | CID rotation lands with migration |
+| Datagram size | Up to `maxSendUdpPayload` (1500) with PMTU discovery | 1200 bytes, or less if the peer's `max_udp_payload_size` is lower | No PMTU discovery yet |
+| 1-RTT frame errors | Exceptions | Frames are applied as parsed; any error is a connection error | Error recovery is not needed after a fatal error |
+
+Initial datagrams below 1200 bytes are rejected. Not implemented yet: loss
+detection and congestion control (Q6; `on_packet_lost` is the hook, and the
+sent-packet map is unbounded until then), key update, 0-RTT, Retry,
+anti-amplification, migration, idle timeout and client connections.
 
 ## Streams and flow control (`cq/stream/`, Q5)
 
@@ -88,6 +103,5 @@ packet types or frames return an explicit error.
 
 ## Not yet ported
 
-The rest of the connection state machine (1-RTT packets, STREAM and flow-control
-frames, connection-level limits from D10 and D11), recovery, congestion control,
-path validation, HTTP/3, and QPACK. See doc 24 phases Q6-Q10.
+The rest of the connection state machine (see above), recovery, congestion
+control, path validation, HTTP/3, and QPACK. See doc 24 phases Q6-Q10.

@@ -150,6 +150,12 @@ class Writer {
     off_ += n;
     return {};
   }
+  // Advances past `n` bytes the caller already filled through buffer().
+  Status skip(size_t n) noexcept {
+    if (remaining() < n) return fail(Error::BufferTooShort);
+    off_ += n;
+    return {};
+  }
 
  private:
   Status uint_n(uint64_t v, size_t n) noexcept {

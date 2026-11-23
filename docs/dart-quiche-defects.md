@@ -237,9 +237,9 @@ number of streams.
 (the `maxDataDelta` RecvBuf already computes for resets) and close with
 FLOW_CONTROL_ERROR past the limit.
 
-**cpp-quiche:** `RecvBuf::write` returns the growth of the highest received
-offset so the connection can charge it. The connection-level check is part
-of wiring streams into `cq::Connection` (Q7).
+**cpp-quiche:** `Connection::charge_rx` adds each stream's growth in highest
+received offset and fails with `FlowControl` past MAX_DATA. Data discarded after
+STOP_SENDING and the unread part of a reset stream return their credit.
 
 ## D11. Retransmissions consume connection send credit again
 
@@ -259,8 +259,9 @@ heuristic raises MAX_DATA.
 **Suggested fix:** charge only growth past each stream's highest sent
 offset.
 
-**cpp-quiche:** `SendBuf::emit_off()` exposes the highest offset sent;
-retransmissions do not move it. The connection will charge only its growth.
+**cpp-quiche:** the connection charges only growth of `SendBuf::emit_off()`;
+retransmissions do not move it and are sent even when credit is used up.
+Covered by the "only new bytes against the peer's MAX_DATA (D11)" test.
 
 ## D12. FIN-only write lost on an idle stream
 
