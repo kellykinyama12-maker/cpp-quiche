@@ -10,15 +10,16 @@ option(CQ_BUILD_TESTS "Build unit tests" ON)
 option(CQ_BUILD_FUZZ "Build fuzz targets (libFuzzer with clang, standalone driver otherwise)" ON)
 option(CQ_WERROR "Treat warnings as errors" OFF)
 option(CQ_SANITIZE "Enable ASan+UBSan (gcc/clang, non-Windows)" OFF)
+option(CQ_AWSLC_LIBSSL "Also build AWS-LC's libssl (TLS over TCP, for embedding servers)" OFF)
 
-# ---- Crypto provider: AWS-LC (libcrypto only) --------------------------------
+# ---- Crypto provider: AWS-LC (libcrypto; libssl only with CQ_AWSLC_LIBSSL) ----
 set(CQ_AWSLC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/aws-lc" CACHE PATH "AWS-LC source tree")
 if(NOT EXISTS "${CQ_AWSLC_DIR}/CMakeLists.txt")
   message(FATAL_ERROR "AWS-LC not found at ${CQ_AWSLC_DIR}. Run tools/fetch-deps.ps1 (or .sh).")
 endif()
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_TOOL OFF CACHE BOOL "" FORCE)
-set(BUILD_LIBSSL OFF CACHE BOOL "" FORCE)
+set(BUILD_LIBSSL ${CQ_AWSLC_LIBSSL} CACHE BOOL "" FORCE)
 set(DISABLE_GO ON CACHE BOOL "" FORCE)
 set(DISABLE_PERL ON CACHE BOOL "" FORCE)
 set(ENABLE_SOURCE_MODIFICATION OFF CACHE BOOL "" FORCE)
