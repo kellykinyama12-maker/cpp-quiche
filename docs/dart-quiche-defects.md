@@ -1,9 +1,15 @@
 # Defects found in dart_quiche during the C++ port
 
-These defects were found while reading `dart-quiche` (commit `a4599c5`) to
-port it to `cpp-quiche`. None of them have been fixed here: the port does not
+These defects were found while reading `dart-quiche` (commit `a4599c5`, the
+HEAD of the standalone repository beside dart-apache) to port it to
+`cpp-quiche`. The copy vendored in dart-apache (`third_party/dart_quiche`,
+from dart-apache commit `0ba3d5d`) has a byte-identical `lib/`, so the line
+numbers apply to it too. None of them have been fixed here: the port does not
 modify Dart code. Each entry gives the location, the evidence, the impact, a
-suggested fix, and how `cpp-quiche` handles it.
+suggested fix, and how `cpp-quiche` handles it. Wording reviewed against the
+RFCs by the dart_quiche maintainers
+([reply](../../dart-apache/docs/dart-quiche-defects-reply.md),
+[response](dart-quiche-defects-response.md)).
 
 Intentional behavior differences that are not defects are listed in
 [PORTING.md](../PORTING.md).
@@ -65,7 +71,7 @@ returned `sh.bytes` are written to the Initial crypto stream
   repeats every 8 bytes. An observer can predict it to within a few bits.
 - Session keys stay secret because they come from the ephemeral X25519
   exchange. However, the random's uniqueness and unpredictability guarantees
-  are lost, and so is any future TLS 1.2 downgrade sentinel.
+  are lost.
 
 **Suggested fix:** fill the random from `Random.secure()`, or accept an
 injected RNG so tests stay deterministic.
@@ -347,13 +353,15 @@ whatever the loss rate: on a congested path it keeps filling queues, and
 losses only cause more retransmissions. This is also unfair to other flows.
 
 **Suggested fix:** in `send`, stop adding ack-eliciting frames once
-`recovery.bytesInFlight() + packet size > cwnd`, except for PTO probes, and
+`recovery.bytesInFlight() + packet size > cwnd`, except for PTO probes and
+when entering recovery (the two exceptions RFC 9002 section 7 allows), and
 keep sending ACK-only packets.
 
 **cpp-quiche:** `Connection::write_application` limits each packet to
 `Recovery::cwnd_available()`; when that leaves no useful room it sends
-ACK-only packets. Probes are always allowed. Covered by the "no more than the
-congestion window allows (D14)" test.
+ACK-only packets. PTO probes are always allowed; the optional extra packet
+on entering recovery (RFC 9002 section 7.3.2, a MAY) is not used. Covered by
+the "no more than the congestion window allows (D14)" test.
 
 ## D15. ACK Delay used without the exponent
 
@@ -377,8 +385,11 @@ typically up to 25 ms.
 
 **Suggested fix:** pass `ack.ackDelay << peerParams.ackDelayExponent`.
 
-**cpp-quiche:** `on_application_ack` scales by the peer's exponent (capped at
-20). Covered by the "scales ACK Delay (D15)" test.
+**cpp-quiche:** `on_application_ack` scales by the peer's exponent. Values
+above 20 are invalid (RFC 9000 section 18.2) and are rejected as
+TRANSPORT_PARAMETER_ERROR when the transport parameters are parsed
+(`src/wire/transport_params.cpp`); the `min(…, 20)` at the ACK is only a
+second guard. Covered by the "scales ACK Delay (D15)" test.
 
 ## D16. Recovery runs on the wall clock
 
@@ -516,8 +527,11 @@ before the client Finished" test.
 - Duplicate control or QPACK streams, a client push stream, and closing a
   critical stream are not detected (H3_STREAM_CREATION_ERROR,
   H3_CLOSED_CRITICAL_STREAM).
-- Duplicate setting identifiers and HTTP/2 setting identifiers are not
-  rejected (H3_SETTINGS_ERROR, section 7.2.4.1).
+- HTTP/2 setting identifiers are not rejected (H3_SETTINGS_ERROR, a MUST in
+  section 7.2.4.1).
+- Duplicate setting identifiers are not rejected. Section 7.2.4 forbids
+  sending them but only allows (MAY) the receiver to treat them as
+  H3_SETTINGS_ERROR; cpp-quiche chooses to.
 
 **Impact:** a peer that violates the protocol keeps a working connection
 instead of being closed, and state machines downstream see sequences they
@@ -538,10 +552,12 @@ follow RFC 9114 and RFC 9204" test.
 **Impact:** RFC 9114 section 4.1.2 says malformed requests MUST be treated as
 a stream error (H3_MESSAGE_ERROR). Dart forwards requests with upper-case
 field names, pseudo-headers after regular fields or in trailers, duplicate
-or unknown pseudo-headers, missing `:method`/`:scheme`/`:path`, http and
+or unknown pseudo-headers, missing `:method`/`:scheme`/`:path` (CONNECT
+omits `:scheme` and `:path`, section 4.4), http and
 https requests with neither `:authority` nor `Host` (or with them empty,
 section 4.3.1), and connection-specific fields (`connection`,
-`transfer-encoding`, ...). A
+`transfer-encoding`, ..., and `te` with any value other than `trailers`,
+section 4.2). A
 server or proxy built on it (dart-apache) then has to get these right
 itself; mismatches between layers are the usual source of request
 smuggling.
@@ -589,16 +605,18 @@ handling (line 923).
 
 - The reserved bits (0x0c in long headers, 0x18 in short headers) are never
   checked after header protection is removed. RFC 9000 sections 17.2 and
-  17.3.1 make nonzero values a PROTOCOL_VIOLATION.
+  17.3.1 make nonzero values a PROTOCOL_VIOLATION (MUST).
 - A packet whose payload holds no frames is accepted; section 12.4 makes it a
-  PROTOCOL_VIOLATION.
+  PROTOCOL_VIOLATION (MUST).
 - `_onAckFrame` (line 2416) does not check that acknowledged packet numbers
-  were sent (section 13.1). With qlog enabled it also expands every
-  acknowledged range into a list, so one ACK frame claiming a range of
+  were sent; section 13.1 says an endpoint SHOULD treat that as a
+  PROTOCOL_VIOLATION if it can detect it. With qlog enabled it also expands
+  every acknowledged range into a list, so one ACK frame claiming a range of
   2^62 packets makes the loop effectively unbounded.
 - RETIRE_CONNECTION_ID removes the sequence number from the local pool
-  without checking that it was issued or that it is not the CID the packet
-  was sent to (section 19.16: PROTOCOL_VIOLATION).
+  without checking that it was issued (section 19.16: PROTOCOL_VIOLATION,
+  MUST) or that it is not the CID the packet was sent to (section 19.16:
+  the receiver MAY treat it as a PROTOCOL_VIOLATION).
 
 **Impact:** low for the first three, since the packets are authenticated;
 they are conformance failures that h3spec reports. The qlog expansion is a
@@ -608,8 +626,9 @@ denial of service when qlog is on.
 decryption, validate ACK ranges against the sent packet numbers, and
 validate RETIRE_CONNECTION_ID against the issued sequence numbers.
 
-**cpp-quiche:** all four are PROTOCOL_VIOLATION; covered by the "rejects
-reserved bits, empty packets, unsent ACKs and RETIRE_CONNECTION_ID" test.
+**cpp-quiche:** treats all of them as PROTOCOL_VIOLATION, including the
+SHOULD and MAY cases; covered by the "rejects reserved bits, empty packets,
+unsent ACKs and RETIRE_CONNECTION_ID" test.
 
 ## D25. TLS KeyUpdate in 1-RTT is skipped
 
