@@ -3,3 +3,4 @@
 /third_party/catch2/
 /compile_commands.json
 /.cache/
+__pycache__/
