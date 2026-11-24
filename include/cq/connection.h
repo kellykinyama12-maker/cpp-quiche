@@ -108,6 +108,9 @@ class Connection {
   // Bytes stream_send() would accept (stream credit only; connection credit
   // limits transmission, not buffering).
   Result<uint64_t> stream_capacity(uint64_t id);
+  // Send priority (RFC 9218 urgency 0-7, 0 first; incremental streams take
+  // turns, others go in stream order). For an existing stream.
+  Status stream_priority(uint64_t id, uint8_t urgency, bool incremental);
   std::vector<uint64_t> readable() const { return streams_.readable(); }
   std::vector<uint64_t> writable() const { return streams_.writable(); }
 

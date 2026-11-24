@@ -38,6 +38,7 @@ Intentional behavior differences that are not defects are listed in
 | D26 | Low | HTTP/3 | Push-ID frames and QPACK decoder-stream instructions are not validated |
 | D27 | High | QPACK | The dynamic table breaks RFC 9204 synchronization: unsafe eviction, ignored blocked-stream limit, wrong MaxEntries, no acknowledgments, split instructions fail |
 | D28 | Medium | HTTP/3 | `sendGoAway` does not stop the server processing requests at or above the GOAWAY ID |
+| D29 | Medium | HTTP/3 | Control and QPACK streams are not prioritized, so responses overtake SETTINGS and the inserts they reference |
 
 ## D1. ServerHello random comes from the clock
 
@@ -740,6 +741,33 @@ first as a failure rather than a retry. `drained()` is true once every
 request below the ID is done and its response acknowledged. Covered by the
 GOAWAY tests and the aioquic `h3-goaway`/`h3-shutdown` and Edge
 `goaway-every-4-requests` interop runs.
+
+## D29. Response data can overtake SETTINGS and QPACK instructions
+
+**Location:** `lib/src/stream.dart` (streams default to urgency 3,
+incremental, scheduled in creation order) and `lib/src/h3_connection.dart`,
+which never raises the priority of its control and QPACK encoder/decoder
+streams. Found by code review: the C++ port inherited the same scheduling and
+the failure was reproduced against cpp-quiche, not against Dart.
+
+**Impact:** a client's first requests usually arrive in the same flight as
+the handshake completes, so their streams exist before the server opens its
+control and QPACK streams. With equal priority and creation order, the
+first responses are sent before SETTINGS and before the encoder instructions
+they reference. That is legal (the client blocks on QPACK), but it costs at
+least a packet of latency, and some clients mishandle it. h2load (nghttp2
+1.71 / nghttp3 1.19) counted every response stream that ended while still
+QPACK-blocked as failed: 3 of every 8 requests on a new connection with 8
+concurrent streams. Once Dart's dynamic table works (D27), the same happens
+there.
+
+**Suggested fix:** give the control and QPACK streams the highest urgency, so
+they always go out first.
+
+**cpp-quiche:** `Connection::stream_priority`; `ServerConnection` gives its
+control and QPACK streams urgency 0. Covered by the "HTTP/3 sends control and
+QPACK streams ahead of response data" test, and h2load runs 100,000 requests
+over 32 connections × 16 streams without a failure.
 
 ## Related plan items
 

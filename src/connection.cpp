@@ -688,6 +688,13 @@ Result<stream::ReadResult> Connection::stream_recv(uint64_t id, MutBytes out) {
   return r;
 }
 
+Status Connection::stream_priority(uint64_t id, uint8_t urgency, bool incremental) {
+  stream::Stream* s = streams_.get(id);
+  if (!s || urgency > 7) return fail(Error::InvalidState);
+  streams_.set_priority(*s, urgency, incremental);
+  return {};
+}
+
 Status Connection::stream_reset(uint64_t id, uint64_t error_code) {
   stream::Stream* s = streams_.get(id);
   if (!s || (!stream::is_local(id, true) && !stream::is_bidi(id))) return fail(Error::InvalidState);

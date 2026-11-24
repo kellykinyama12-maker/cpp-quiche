@@ -112,6 +112,10 @@ Status ServerConnection::open_control_stream() {
     decoder_out_.push_back(0x03);
     CQ_CHECK(flush_qpack());
   }
+  // Critical streams go out before request data: SETTINGS first, and
+  // encoder instructions ahead of the field sections that reference them,
+  // so a response does not wait for (or arrive before) its inserts.
+  for (uint64_t id : {kControlStream, uint64_t{7}, uint64_t{11}}) (void)quic_.stream_priority(id, 0, false);
   return {};
 }
 

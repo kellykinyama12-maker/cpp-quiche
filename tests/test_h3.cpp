@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <string>
@@ -502,6 +503,34 @@ TEST_CASE("HTTP/3 responses use the dynamic table the client allows", "[h3]") {
   REQUIRE(t.h3.process());
   CHECK(t.h3.encoder().known_received_count() == t.h3.encoder().table().insert_count());
   CHECK_FALSE(t.h3.close_code());
+}
+
+TEST_CASE("HTTP/3 sends control and QPACK streams ahead of response data", "[h3]") {
+  // Requests that arrive before the server's own streams exist (they open
+  // with the first process()) must still not overtake SETTINGS and the
+  // encoder instructions their responses reference: a client that sees a
+  // complete response stream before the inserts it needs may drop it (h2load).
+  H3Peer t;
+  REQUIRE(t.send(2, client_control(vi({0x01, 4096, 0x07, 16}))));
+  const std::vector<uint64_t> ids = {0, 4, 8, 12, 16, 20, 24, 28};
+  for (uint64_t id : ids) REQUIRE(t.send(id, headers_frame(kGet), true));
+  REQUIRE(t.h3.process());
+  (void)t.events();
+  const std::vector<H3Header> response = {
+      {":status", "200"}, {"server", "cq-server"}, {"content-type", "application/octet-stream"}};
+  for (uint64_t id : ids) REQUIRE(t.h3.send_response(id, response, true));
+  REQUIRE(t.h3.process());
+  std::vector<uint64_t> order;  // stream IDs in the order their bytes were sent
+  while (auto sp = t.p.pull()) {
+    for (const Stream& s : sp->all<Stream>()) order.push_back(s.stream_id);
+  }
+  auto first = [&](auto pred) { return std::find_if(order.begin(), order.end(), pred) - order.begin(); };
+  const auto control = first([](uint64_t id) { return id == 3; });
+  const auto encoder = first([](uint64_t id) { return id == 7; });
+  const auto request = first([](uint64_t id) { return stream::is_bidi(id); });
+  REQUIRE(static_cast<size_t>(request) < order.size());
+  CHECK(control < request);
+  CHECK(encoder < request);
 }
 
 TEST_CASE("HTTP/3 GOAWAY keeps received requests, rejects later ones and drains", "[h3]") {
