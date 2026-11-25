@@ -355,6 +355,111 @@ TEST_CASE("Connection sends no more than the congestion window allows (D14)", "[
   CHECK(ack->all<Stream>().empty());
 }
 
+namespace {
+
+// Pulls datagrams until one is a PMTU probe (PING and padding only, larger
+// than 1200 bytes); returns its packet number, or nullopt.
+std::optional<uint64_t> pull_probe(Peer& p) {
+  for (int i = 0; i < 8; ++i) {
+    auto sp = p.pull(1500);
+    if (!sp) return std::nullopt;
+    if (p.last_size > 1200) {
+      CHECK(sp->frames.size() == 1);
+      CHECK(sp->all<Ping>().size() == 1);
+      return sp->pn;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST_CASE("Connection discovers a larger path MTU (RFC 9000 section 14.3)", "[connection][pmtud]") {
+  auto p = make_peer(local_params(1 << 20, 1 << 20, 10), local_params(1 << 22, 1 << 22, 0));
+  p.conn.enable_pmtud(1472);
+  // No probe before the handshake is confirmed.
+  REQUIRE(p.deliver(encode({Ping{}})));
+  while (p.pull()) {
+  }
+  p.conn.confirm_handshake();
+  const auto probe = pull_probe(p);
+  REQUIRE(probe);
+  CHECK(p.last_size == 1472);
+  CHECK(p.conn.max_datagram_size() == 1200);
+  // One probe at a time.
+  CHECK_FALSE(pull_probe(p));
+  p.now += std::chrono::milliseconds(10);
+  p.ack(*probe, *probe + 1);
+  CHECK(p.conn.max_datagram_size() == 1472);
+  CHECK(p.conn.recovery().congestion().max_datagram_size() == 1472);
+
+  // Stream data now fills 1472-byte datagrams.
+  REQUIRE(p.deliver(encode({Stream{0, 0, bytes("x"), false}})));
+  const auto body = pattern(20000);
+  REQUIRE(*p.conn.stream_send(0, body, false) == body.size());
+  size_t largest = 0;
+  while (auto sp = p.pull(1472)) largest = std::max(largest, p.last_size);
+  CHECK(largest == 1472);
+  CHECK_FALSE(pull_probe(p));  // the search is over
+}
+
+TEST_CASE("Connection treats lost PMTU probes as path limits, not congestion", "[connection][pmtud]") {
+  auto peer_tp = local_params(1 << 22, 1 << 22, 0);
+  peer_tp.max_udp_payload_size = 1460;  // the peer's limit caps the search
+  auto p = make_peer(local_params(1 << 20, 1 << 20, 10), peer_tp);
+  p.conn.enable_pmtud(1472);
+  p.conn.confirm_handshake();
+  REQUIRE(p.deliver(encode({Stream{0, 0, bytes("x"), false}})));
+  const uint64_t cwnd = p.conn.recovery().cwnd();
+
+  // Each candidate is tried three times; losses (detected by later ACKs)
+  // never shrink the congestion window.
+  std::vector<size_t> sizes;
+  for (int round = 0; round < 12; ++round) {
+    const auto probe = pull_probe(p);
+    if (!probe) break;
+    sizes.push_back(p.last_size);
+    // Three later packets are acknowledged, so the probe is declared lost
+    // by the packet threshold.
+    uint64_t last = 0;
+    for (int i = 0; i < 3; ++i) {
+      REQUIRE(p.conn.stream_send(0, bytes("data"), false));
+      auto sp = p.pull();
+      REQUIRE(sp);
+      last = sp->pn;
+    }
+    p.now += std::chrono::milliseconds(10);
+    p.ack(*probe + 1, last + 1);
+  }
+  CHECK(sizes == std::vector<size_t>{1452, 1452, 1452, 1400, 1400, 1400, 1280, 1280, 1280});
+  CHECK(p.conn.max_datagram_size() == 1200);
+  CHECK(p.conn.recovery().cwnd() >= cwnd);
+  CHECK_FALSE(pull_probe(p));
+}
+
+TEST_CASE("Connection falls back to 1200 bytes after a PMTU black hole", "[connection][pmtud]") {
+  auto p = make_peer(local_params(1 << 20, 1 << 20, 10), local_params(1 << 22, 1 << 22, 0));
+  p.conn.enable_pmtud(1472);
+  p.conn.confirm_handshake();
+  const auto probe = pull_probe(p);
+  REQUIRE(probe);
+  p.ack(*probe, *probe + 1);
+  REQUIRE(p.conn.max_datagram_size() == 1472);
+  // The path shrinks: nothing is acknowledged any more.
+  REQUIRE(p.deliver(encode({Stream{0, 0, bytes("x"), false}})));
+  REQUIRE(p.conn.stream_send(0, pattern(5000), false));
+  while (p.pull(1472)) {
+  }
+  for (int i = 0; i < 3; ++i) {
+    p.expire();
+    while (p.pull(1472)) {
+    }
+  }
+  CHECK(p.conn.max_datagram_size() == 1200);
+  while (auto sp = p.pull()) {
+  }  // pull() requires <= 1200 again
+}
+
 TEST_CASE("Connection scales ACK Delay by the peer's ack_delay_exponent (D15)", "[connection]") {
   auto peer_tp = local_params(1000, 1000, 1);
   peer_tp.ack_delay_exponent = 3;

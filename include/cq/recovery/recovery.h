@@ -6,6 +6,7 @@
 // sizes and times only; the connection keeps what each packet carried and
 // requeues it when Recovery reports a packet lost or asks for a probe.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -81,6 +82,12 @@ class NewReno {
   }
   void on_packet_acked(uint64_t size, Instant time_sent) noexcept;
   void on_congestion_event(Instant largest_lost_time_sent, Instant now) noexcept;
+  // Path MTU discovery raised (or a black hole lowered) the datagram size.
+  void set_max_datagram_size(uint64_t size) noexcept {
+    max_datagram_size_ = size;
+    cwnd_ = std::max(cwnd_, size * kMinimumWindowPackets);
+  }
+  uint64_t max_datagram_size() const noexcept { return max_datagram_size_; }
 
  private:
   uint64_t max_datagram_size_;
@@ -114,8 +121,11 @@ class Recovery {
   }
   void set_max_ack_delay(Duration d) noexcept { rtt_.set_max_ack_delay(d); }
 
-  // Only ack-eliciting packets are tracked; they all count as in flight.
-  void on_packet_sent(Space space, uint64_t pn, uint64_t size, bool has_data, Instant now);
+  // Only ack-eliciting packets are tracked; they all count as in flight. A
+  // lost PMTU probe is not a sign of congestion (RFC 9000 section 14.4).
+  void on_packet_sent(Space space, uint64_t pn, uint64_t size, bool has_data, Instant now,
+                      bool pmtu_probe = false);
+  void set_max_datagram_size(uint64_t size) noexcept { cc_.set_max_datagram_size(size); }
   AckOutcome on_ack_received(Space space, const RangeSet& acked, Duration ack_delay, Instant now);
   // Error::Done-like: returns nullopt when the timer was not due.
   std::optional<TimeoutOutcome> on_timeout(Instant now);
@@ -144,6 +154,7 @@ class Recovery {
     Instant time_sent;
     uint64_t size;
     bool has_data;
+    bool pmtu_probe = false;
   };
   struct SpaceState {
     std::map<uint64_t, Sent> sent;  // unacknowledged and not lost

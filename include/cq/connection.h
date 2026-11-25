@@ -96,6 +96,14 @@ class Connection {
   // Writes pending Initial/Handshake ACK-only packets only.
   Result<size_t> send_acknowledgements(MutBytes out);
 
+  // Datagram packetization layer PMTU discovery (RFC 9000 section 14.3):
+  // once the handshake is confirmed, send() probes for datagrams up to
+  // `ceiling` bytes (and the peer's max_udp_payload_size) with PING+PADDING
+  // packets; an acknowledged probe raises the datagram size. The socket must
+  // not fragment (DF). Off by default: datagrams stay at 1200 bytes.
+  void enable_pmtud(size_t ceiling);
+  size_t max_datagram_size() const noexcept { return max_datagram_; }
+
   // Application stream API. Server-initiated streams are opened on first
   // send. stream_recv/stream_send fail with Error::Done for a collected
   // stream and InvalidState for a stream that does not exist or has no such
@@ -157,6 +165,7 @@ class Connection {
     bool max_data = false;
     bool max_streams_bidi = false;
     bool max_streams_uni = false;
+    size_t pmtu_probe = 0;  // a PMTU probe of this size
   };
 
   Connection(uint32_t version, ConnectionId original_dcid, ConnectionId local_scid,
@@ -196,6 +205,11 @@ class Connection {
   // when there is nothing to send at that level.
   Result<size_t> write_long(EncryptionLevel level, MutBytes out, Instant now, bool ack_only);
   Result<size_t> write_application(MutBytes out, Instant now);
+  // A PING+PADDING packet filling `out` (RFC 9000 section 14.4).
+  Result<size_t> write_pmtu_probe(MutBytes out, Instant now);
+  // The next PMTU size to probe, if a probe may be sent now.
+  std::optional<size_t> pmtu_candidate() const noexcept;
+  void on_pmtu_probe_lost();
   Result<size_t> write_close(MutBytes out);
   Result<size_t> seal_packet(wire::PacketType type, PacketNumberSpace& space, const crypto::DirectionalKeys& keys,
                              Bytes frames, MutBytes out);
@@ -230,6 +244,17 @@ class Connection {
   std::map<uint64_t, SentPacket> sent_;
   std::deque<std::array<uint8_t, 8>> path_responses_;
   recovery::Recovery recovery_{kMaxDatagramSize};
+  // The current datagram size, and the PMTU search (RFC 8899, reduced):
+  // candidate sizes largest first, up to kMaxPmtuProbes tries each.
+  static constexpr unsigned kMaxPmtuProbes = 3;
+  size_t max_datagram_ = kMaxDatagramSize;
+  struct Pmtud {
+    std::vector<size_t> candidates;
+    size_t next = 0;
+    unsigned tries = 0;
+    std::optional<uint64_t> in_flight;  // packet number of the probe
+    bool done = true;
+  } pmtud_;
 
   // TLS (accept() only) and the server's CRYPTO streams for Initial and
   // Handshake, with the chunks each ack-eliciting packet carried.

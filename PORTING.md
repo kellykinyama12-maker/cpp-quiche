@@ -76,7 +76,7 @@ packets, then 1-RTT packets with streams and flow control.
 | Lost control frames | Only lost CRYPTO and STREAM data are requeued (`send`, loss loop) | HANDSHAKE_DONE, MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, RESET_STREAM and STOP_SENDING are requeued by `on_packet_lost`, with current values | RFC 9000 section 13.3 |
 | HANDSHAKE_DONE, NEW_TOKEN from a client | HANDSHAKE_DONE ignored by the server; NEW_TOKEN stored whatever the role | `PROTOCOL_VIOLATION` | RFC 9000 sections 19.7, 19.20 |
 | NEW_CONNECTION_ID | Stored; RETIRE_CONNECTION_ID queued for `retire_prior_to` | Ignored; only the handshake CID is used | CID rotation lands with migration |
-| Datagram size | Up to `maxSendUdpPayload` (1500) with PMTU discovery | 1200 bytes, or less if the peer's `max_udp_payload_size` is lower | No PMTU discovery yet |
+| Datagram size | Up to `maxSendUdpPayload` (1500) with PMTU discovery | 1200 bytes by default; with `enable_pmtud(ceiling)`, DPLPMTUD (RFC 8899) probes {ceiling, 1452, 1400, 1280} with PING+PADDING packets once the handshake is confirmed, never above the peer's `max_udp_payload_size` | Probe losses are not congestion signals; three or more consecutive PTOs fall back to 1200 (black hole) |
 | 1-RTT frame errors | Exceptions | Frames are applied as parsed; any error is a connection error | Error recovery is not needed after a fatal error |
 | TLS integration | `TlsServerDriver.poll` over the connection | `Connection::accept()` owns a `TlsServer`; CRYPTO data is handed to TLS packet by packet, so 1-RTT data coalesced behind the client Finished sees the completed handshake | Ordering within a datagram |
 | Server CRYPTO send | Per-epoch `SendBuf` CRYPTO streams | Same, retransmitted from Recovery losses and PTO probes | |

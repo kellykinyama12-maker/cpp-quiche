@@ -87,7 +87,7 @@ TEST_CASE("QPACK prefix integers follow RFC 7541 C.1", "[qpack]") {
   CHECK(enc(10, 5) == "0a");
   CHECK(enc(1337, 5) == "1f9a0a");
   CHECK(enc(42, 8) == "2a");
-  for (uint64_t v : {0ull, 30ull, 31ull, 127ull, 128ull, 1337ull, 1ull << 40, kMaxVarint}) {
+  for (uint64_t v : std::initializer_list<uint64_t>{0, 30, 31, 127, 128, 1337, 1ull << 40, kMaxVarint}) {
     Writer w(buf);
     REQUIRE(encode_prefix_int(w, v, 0xe0, 5));
     Reader r(w.written());

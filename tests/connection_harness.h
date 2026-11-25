@@ -85,6 +85,7 @@ struct Peer {
   DirectionalKeys open = keys_for(kServerSecret);
   uint64_t next_pn = 0;
   uint64_t largest_rx = 0;
+  size_t last_size = 0;  // of the datagram pull() last returned
   Instant now{};
 
   // `first_byte_bits` is ORed into the unprotected first byte (reserved bits);
@@ -113,14 +114,16 @@ struct Peer {
   }
 
   // The 1-RTT packet of the next datagram, or nullopt when nothing is pending.
-  std::optional<ServerPacket> pull() {
+  // Datagrams over `max_datagram` fail the test; `last_size` is the size.
+  std::optional<ServerPacket> pull(size_t max_datagram = 1200) {
     std::vector<uint8_t> buf(1500);
     auto n = conn.send(buf, now);
     if (!n) {
       REQUIRE(n.error() == Error::Done);
       return std::nullopt;
     }
-    REQUIRE(*n <= 1200);
+    REQUIRE(*n <= max_datagram);
+    last_size = *n;
     size_t off = 0;
     for (;;) {
       auto h = parse_header(Bytes(buf.data() + off, *n - off), 0);

@@ -604,6 +604,14 @@ Status Connection::on_application_ack(const wire::Ack& ack, Instant now) {
   for (uint64_t pn : outcome.acked) {
     auto it = sent_.find(pn);
     if (it == sent_.end()) continue;
+    if (const size_t probe = it->second.pmtu_probe) {
+      // The path carries datagrams of this size (candidates go largest
+      // first, so the search is over).
+      max_datagram_ = std::max(max_datagram_, probe);
+      recovery_.set_max_datagram_size(max_datagram_);
+      pmtud_.in_flight.reset();
+      pmtud_.done = true;
+    }
     for (const SentStreamChunk& c : it->second.streams) {
       if (stream::Stream* s = streams_.get(c.id)) {
         s->send.ack(c.offset, c.len, c.fin);
@@ -630,6 +638,10 @@ void Connection::on_packet_lost(uint64_t packet_number) {
   if (it == sent_.end()) return;
   SentPacket p = std::move(it->second);
   sent_.erase(it);
+  if (p.pmtu_probe) {
+    on_pmtu_probe_lost();
+    return;
+  }
   requeue_stream_data(p);
   if (p.handshake_done) handshake_done_pending_ = true;
   if (p.max_data) max_data_pending_ = true;
@@ -656,6 +668,13 @@ void Connection::on_timeout(Instant now) {
   for (uint64_t pn : outcome->lost) on_packet_lost(pn);
   for (uint64_t pn : outcome->probes) {
     if (auto it = sent_.find(pn); it != sent_.end()) requeue_stream_data(it->second);
+  }
+  // Repeated PTOs after the datagram size was raised suggest a PMTU black
+  // hole (the path's MTU shrank): fall back to the minimum for good.
+  if (outcome->pto && recovery_.pto_count() >= 3 && max_datagram_ > kMaxDatagramSize) {
+    max_datagram_ = kMaxDatagramSize;
+    recovery_.set_max_datagram_size(max_datagram_);
+    pmtud_.done = true;
   }
 }
 
@@ -1073,7 +1092,17 @@ Result<size_t> Connection::write_application(MutBytes out, Instant now) {
 
 Result<size_t> Connection::send(MutBytes out, Instant now) {
   if (closed_) return fail(Error::Done);
-  size_t limit = std::min(out.size(), kMaxDatagramSize);
+  if (!close_pending_) {
+    // A PMTU probe goes alone in its datagram.
+    if (const auto size = pmtu_candidate(); size && out.size() >= *size) {
+      auto n = write_pmtu_probe(out.first(*size), now);
+      if (n) {
+        bytes_sent_ += *n;
+        return n;
+      }
+    }
+  }
+  size_t limit = std::min(out.size(), max_datagram_);
   if (peer_tp_) limit = static_cast<size_t>(std::min<uint64_t>(limit, peer_tp_->max_udp_payload_size));
   if (!address_validated_) {
     const uint64_t allowance = 3 * bytes_received_ > bytes_sent_ ? 3 * bytes_received_ - bytes_sent_ : 0;
@@ -1108,5 +1137,71 @@ Result<size_t> Connection::send(MutBytes out, Instant now) {
   if (total == 0) return fail(Error::Done);
   bytes_sent_ += total;
   return total;
+}
+
+// ---- Path MTU discovery ---------------------------------------------------------------
+
+void Connection::enable_pmtud(size_t ceiling) {
+  pmtud_ = Pmtud{};
+  // The ceiling first (usually an Ethernet path for IPv4), then common
+  // smaller paths: IPv6 over Ethernet, tunnels, the IPv6 minimum MTU.
+  for (size_t c : {ceiling, size_t{1452}, size_t{1400}, size_t{1280}}) {
+    if (c > kMaxDatagramSize && c <= ceiling && c <= 65527 &&
+        std::find(pmtud_.candidates.begin(), pmtud_.candidates.end(), c) == pmtud_.candidates.end())
+      pmtud_.candidates.push_back(c);
+  }
+  pmtud_.done = pmtud_.candidates.empty();
+}
+
+std::optional<size_t> Connection::pmtu_candidate() const noexcept {
+  if (pmtud_.done || pmtud_.in_flight || !handshake_confirmed_ || !address_validated_ || !app_send_keys_ ||
+      !peer_scid_ || !peer_tp_)
+    return std::nullopt;
+  for (size_t i = pmtud_.next; i < pmtud_.candidates.size(); ++i) {
+    const size_t c = pmtud_.candidates[i];
+    if (c <= max_datagram_) return std::nullopt;
+    if (c > peer_tp_->max_udp_payload_size) continue;
+    // A probe is subject to congestion control like any packet.
+    if (recovery_.cwnd_available() < c) return std::nullopt;
+    return c;
+  }
+  return std::nullopt;
+}
+
+Result<size_t> Connection::write_pmtu_probe(MutBytes out, Instant now) {
+  PacketNumberSpace& space = application_space_;
+  if (space.next_send_packet_number > kMaxVarint) return fail(Error::InvalidState);
+  const uint64_t pn = space.next_send_packet_number;
+  const size_t pn_len = wire::pkt_num_len(pn, space.has_largest_acked ? space.largest_acked : 0);
+  const size_t header_len = 1 + peer_scid_->size() + pn_len;
+  wire::Header header;
+  header.type = wire::PacketType::Short;
+  header.dcid = *peer_scid_;
+  header.pkt_num = pn;
+  header.pkt_num_len = pn_len;
+  Writer w(out.first(out.size() - crypto::kTagLen));
+  CQ_CHECK(wire::write_header(w, header));
+  CQ_CHECK(wire::encode_pkt_num(w, pn, pn_len));
+  CQ_CHECK(wire::encode_frame(w, wire::Ping{}));
+  CQ_CHECK(w.zeros(w.remaining()));  // PADDING
+  CQ_TRY(const size_t written, crypto::protect_packet(out, header_len, pn_len, pn, w.offset() - header_len,
+                                                       app_send_keys_->packet, app_send_keys_->hp));
+  recovery_.on_packet_sent(recovery::Space::Application, pn, written, false, now, true);
+  SentPacket sent;
+  sent.pmtu_probe = written;
+  sent_.emplace(pn, std::move(sent));
+  ++space.next_send_packet_number;
+  // Remember which candidate this probe tests.
+  while (pmtud_.next < pmtud_.candidates.size() && pmtud_.candidates[pmtud_.next] != written) ++pmtud_.next;
+  pmtud_.in_flight = pn;
+  return written;
+}
+
+void Connection::on_pmtu_probe_lost() {
+  pmtud_.in_flight.reset();
+  if (++pmtud_.tries < kMaxPmtuProbes) return;
+  pmtud_.tries = 0;
+  ++pmtud_.next;
+  if (pmtud_.next >= pmtud_.candidates.size()) pmtud_.done = true;
 }
 }  // namespace cq

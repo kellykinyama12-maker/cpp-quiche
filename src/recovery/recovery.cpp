@@ -70,10 +70,10 @@ void NewReno::on_congestion_event(Instant largest_lost_time_sent, Instant now) n
 
 // ---- Recovery -------------------------------------------------------------------------
 
-void Recovery::on_packet_sent(Space space, uint64_t pn, uint64_t size, bool has_data, Instant now) {
+void Recovery::on_packet_sent(Space space, uint64_t pn, uint64_t size, bool has_data, Instant now, bool pmtu_probe) {
   SpaceState& s = spaces_[index(space)];
   cc_.on_packet_sent(bytes_in_flight_, size);
-  s.sent.emplace(pn, Sent{now, size, has_data});
+  s.sent.emplace(pn, Sent{now, size, has_data, pmtu_probe});
   s.last_ack_eliciting = now;
   bytes_in_flight_ += size;
   set_timer(now);
@@ -132,7 +132,7 @@ void Recovery::detect_lost(Space space, Instant now, std::vector<uint64_t>& lost
     }
     lost.push_back(it->first);
     bytes_in_flight_ -= std::min(bytes_in_flight_, it->second.size);
-    largest_lost_sent = it->second.time_sent;
+    if (!it->second.pmtu_probe) largest_lost_sent = it->second.time_sent;
     it = s.sent.erase(it);
   }
   if (largest_lost_sent) cc_.on_congestion_event(*largest_lost_sent, now);
