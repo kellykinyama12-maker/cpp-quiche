@@ -612,6 +612,13 @@ bool QpackEncoder::seen_before(std::string_view name, std::string_view value) {
 }
 
 Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers, std::vector<uint8_t>& out) {
+  std::vector<HeaderRef> refs;
+  refs.reserve(headers.size());
+  for (const Header& h : headers) refs.push_back({h.name, h.value});
+  return encode(stream_id, refs, out);
+}
+
+Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> headers, std::vector<uint8_t>& out) {
   enum class Kind : uint8_t { StaticIndexed, StaticName, DynamicIndexed, DynamicName, Literal };
   struct Rep {
     Kind kind;
@@ -622,8 +629,8 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
   std::vector<Rep> reps;
   reps.reserve(headers.size());
   // Lower-cased copies of names that had upper case (rare: HTTP/3 field
-  // names are lower case); stable while `reps` refers to them.
-  std::deque<std::string> lowered;
+  // names are lower case). Reserved once, so views into it stay valid.
+  std::vector<std::string> lowered;
   uint64_t ric = 0;
   uint64_t min_ref = UINT64_MAX;
   bool blocking = false;
@@ -638,9 +645,10 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
     min_ref = std::min(min_ref, abs);
     return true;
   };
-  for (const Header& h : headers) {
+  for (const HeaderRef& h : headers) {
     std::string_view name = h.name;
     if (std::any_of(name.begin(), name.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
+      if (lowered.empty()) lowered.reserve(headers.size());
       std::string& l = lowered.emplace_back(h.name);
       for (char& c : l) c = static_cast<char>(lower(static_cast<uint8_t>(c)));
       name = l;

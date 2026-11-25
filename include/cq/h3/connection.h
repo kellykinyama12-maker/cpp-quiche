@@ -105,6 +105,8 @@ class ServerConnection {
   Result<size_t> recv_body(uint64_t stream_id, MutBytes out);
 
   Status send_response(uint64_t stream_id, std::span<const Header> headers, bool fin);
+  // The same, from views (no copies of the field strings).
+  Status send_response(uint64_t stream_id, std::span<const HeaderRef> headers, bool fin);
   // Sends up to body.size() bytes as one DATA frame; returns the bytes
   // accepted (possibly 0). `fin` applies only when all of `body` is accepted.
   Result<size_t> send_body(uint64_t stream_id, Bytes body, bool fin);

@@ -31,6 +31,12 @@ struct Header {
   friend bool operator==(const Header&, const Header&) = default;
 };
 
+// A field to send, referring to storage the caller keeps for the call.
+struct HeaderRef {
+  std::string_view name;
+  std::string_view value;
+};
+
 // HPACK Huffman code. huffman_encoded_len() is the encoded size in bytes.
 size_t huffman_encoded_len(std::string_view s) noexcept;
 Status huffman_encode(std::string_view s, Writer& w) noexcept;
@@ -154,6 +160,7 @@ class QpackEncoder {
   // Encodes a field section for `stream_id` into `out`, possibly queueing
   // insert instructions. Names are written lower-case.
   Status encode(uint64_t stream_id, std::span<const Header> headers, std::vector<uint8_t>& out);
+  Status encode(uint64_t stream_id, std::span<const HeaderRef> headers, std::vector<uint8_t>& out);
 
   // Bytes from the peer's decoder stream; split instructions are kept.
   // Error::InvalidFrame is QPACK_DECODER_STREAM_ERROR.

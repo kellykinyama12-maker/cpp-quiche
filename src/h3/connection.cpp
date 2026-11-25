@@ -601,6 +601,13 @@ Status ServerConnection::flush(uint64_t id, RequestStream& s) {
 }
 
 Status ServerConnection::send_response(uint64_t stream_id, std::span<const Header> headers, bool fin) {
+  std::vector<HeaderRef> refs;
+  refs.reserve(headers.size());
+  for (const Header& h : headers) refs.push_back({h.name, h.value});
+  return send_response(stream_id, std::span<const HeaderRef>(refs), fin);
+}
+
+Status ServerConnection::send_response(uint64_t stream_id, std::span<const HeaderRef> headers, bool fin) {
   auto it = requests_.find(stream_id);
   if (it == requests_.end()) return fail(Error::InvalidState);
   RequestStream& s = it->second;
