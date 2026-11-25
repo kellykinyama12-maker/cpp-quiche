@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <optional>
+#include <unordered_map>
+#include <vector>
 
 namespace cq::h3 {
 
@@ -74,13 +77,18 @@ struct StaticMatch {
   bool full;
 };
 std::optional<StaticMatch> find_static(std::string_view name, std::string_view value) noexcept {
-  std::optional<StaticMatch> name_only;
-  for (size_t i = 0; i < std::size(kStaticTable); ++i) {
-    if (kStaticTable[i].name != name) continue;
+  // Entries by name, built once (the table has 99 entries, a few names repeat).
+  static const auto index = [] {
+    std::unordered_map<std::string_view, std::vector<uint8_t>> m;
+    for (size_t i = 0; i < std::size(kStaticTable); ++i) m[kStaticTable[i].name].push_back(static_cast<uint8_t>(i));
+    return m;
+  }();
+  const auto it = index.find(name);
+  if (it == index.end()) return std::nullopt;
+  for (uint8_t i : it->second) {
     if (kStaticTable[i].value == value) return StaticMatch{i, true};
-    if (!name_only) name_only = StaticMatch{i, false};
   }
-  return name_only;
+  return StaticMatch{it->second.front(), false};
 }
 
 }  // namespace
@@ -608,11 +616,14 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
   struct Rep {
     Kind kind;
     uint64_t index;
-    std::string name;
+    std::string_view name;
     std::string_view value;
   };
   std::vector<Rep> reps;
   reps.reserve(headers.size());
+  // Lower-cased copies of names that had upper case (rare: HTTP/3 field
+  // names are lower case); stable while `reps` refers to them.
+  std::deque<std::string> lowered;
   uint64_t ric = 0;
   uint64_t min_ref = UINT64_MAX;
   bool blocking = false;
@@ -628,8 +639,12 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
     return true;
   };
   for (const Header& h : headers) {
-    std::string name = h.name;
-    for (char& c : name) c = static_cast<char>(lower(static_cast<uint8_t>(c)));
+    std::string_view name = h.name;
+    if (std::any_of(name.begin(), name.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
+      std::string& l = lowered.emplace_back(h.name);
+      for (char& c : l) c = static_cast<char>(lower(static_cast<uint8_t>(c)));
+      name = l;
+    }
     const auto m = find_static(name, h.value);
     if (m && m->full) {
       reps.push_back({Kind::StaticIndexed, m->index, {}, {}});
@@ -646,7 +661,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
         const uint64_t size = DynamicTable::entry_size(name, h.value);
         if (*abs < drain && table_.fits(size, std::min(evict_limit(), min_ref)) && *abs >= table_.first_index()) {
           append_prefix_int(out_, table_.insert_count() - 1 - *abs, 0x00, 5);  // Duplicate
-          CQ_CHECK(table_.insert(name, std::string(h.value)));
+          CQ_CHECK(table_.insert(std::string(name), std::string(h.value)));
           const uint64_t dup = table_.insert_count() - 1;
           if (reference(dup)) {
             reps.push_back({Kind::DynamicIndexed, dup, {}, {}});
@@ -665,7 +680,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
           append_string(out_, name, 0x40, 5);  // Insert with literal name
         }
         append_string(out_, h.value, 0x00, 7);
-        CQ_CHECK(table_.insert(name, std::string(h.value)));
+        CQ_CHECK(table_.insert(std::string(name), std::string(h.value)));
         const uint64_t abs = table_.insert_count() - 1;
         if (reference(abs)) {
           reps.push_back({Kind::DynamicIndexed, abs, {}, {}});
@@ -683,7 +698,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const Header> headers,
         continue;
       }
     }
-    reps.push_back({Kind::Literal, 0, std::move(name), h.value});
+    reps.push_back({Kind::Literal, 0, name, h.value});
   }
 
   // Prefix (section 4.5.1): Base = Required Insert Count, Delta Base 0.
