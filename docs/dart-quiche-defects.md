@@ -51,7 +51,8 @@ Intentional behavior differences that are not defects are listed in
 
 All 29 are fixed in dart-quiche on branch `fix/cpp-port-defects`, each
 with regression tests that fail without the fix (706 tests pass). The
-dart-apache vendored copy (`third_party/dart_quiche`) has not been synced.
+vendored copies (dart-apache `0a3f14a`, the dart-apache-prefix worktree and
+moqt_dart) are synced to dart-quiche `f3ff6fe`.
 
 | # | Commits |
 |---|---|
