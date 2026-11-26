@@ -4,8 +4,9 @@ These defects were found while reading `dart-quiche` (commit `a4599c5`, the
 HEAD of the standalone repository beside dart-apache) to port it to
 `cpp-quiche`. The copy vendored in dart-apache (`third_party/dart_quiche`,
 from dart-apache commit `0ba3d5d`) has a byte-identical `lib/`, so the line
-numbers apply to it too. None of them have been fixed here: the port does not
-modify Dart code. Each entry gives the location, the evidence, the impact, a
+numbers apply to it too. The port does not modify Dart code; the defects
+were later fixed in dart-quiche itself (see [Fix status](#fix-status)). Each
+entry gives the location, the evidence, the impact, a
 suggested fix, and how `cpp-quiche` handles it. Wording reviewed against the
 RFCs by the dart_quiche maintainers
 ([reply](../../dart-apache/docs/dart-quiche-defects-reply.md),
@@ -45,6 +46,56 @@ Intentional behavior differences that are not defects are listed in
 | D27 | High | QPACK | The dynamic table breaks RFC 9204 synchronization: unsafe eviction, ignored blocked-stream limit, wrong MaxEntries, no acknowledgments, split instructions fail |
 | D28 | Medium | HTTP/3 | `sendGoAway` does not stop the server processing requests at or above the GOAWAY ID |
 | D29 | Medium | HTTP/3 | Control and QPACK streams are not prioritized, so responses overtake SETTINGS and the inserts they reference |
+
+## Fix status
+
+All 29 are fixed in dart-quiche on branch `fix/cpp-port-defects`, each
+with regression tests that fail without the fix (706 tests pass). The
+dart-apache vendored copy (`third_party/dart_quiche`) has not been synced.
+
+| # | Commits |
+|---|---|
+| D1 | `909b4e8` |
+| D2, D3, D4, D5 | `48d8166` |
+| D6, D7 | `5a44909` |
+| D8 | `4b1be49` |
+| D9 | `2ba2fba`, `c30aa27`, `eb5a70f`, `4e293d2` |
+| D10 | `e60fd0f`, `a891fc0`, `4d4fe28`, `eb5a70f` |
+| D11 | `7f7b94c`, `58466b0` |
+| D12 | `a20b3ac` |
+| D13 | `2866f68` (urgency), `d5b6b60` (incremental flag, flushable-only ordering) |
+| D14 | `7f7b94c`, `28156fd` |
+| D15 | `f7278f8` |
+| D16 | `63d45e6` (`quicNow()`: embedders should compare deadlines with it) |
+| D17 | `56c9767` |
+| D18 | `8bb8d3e` |
+| D19 | `7cb6028` |
+| D20 | `cc5860c`, `b6e3b24` (HANDSHAKE_DONE after the client Finished) |
+| D21, D22, D23 | `c581c47`, `b6e3b24` (interim responses, frames larger than the read cap) |
+| D24 | `a24315c` |
+| D25 | `ede3a90` |
+| D26 | `29259dd` |
+| D27 | `f06519a`, `b96d7a0`, `8038246`, `f5f1186`, `643b78d`, `6e9535f`, `fa2e364` |
+| D28 | `253e909` |
+| D29 | `2866f68` |
+
+Found while fixing:
+
+- **Client Initials were not padded** (RFC 9000 section 14.1); embedders
+  padded datagrams themselves. Once D17 stopped the overrun, an unpadded
+  Initial no longer bought a whole server flight. `Connection` now pads
+  ack-eliciting client Initial packets (`56c9767`).
+- **A retired peer CID stayed in use.** After `retire_prior_to` or
+  `retirePeerConnectionId`, the client kept sending to the retired CID,
+  including the packet carrying RETIRE_CONNECTION_ID (sections 5.1.2,
+  19.16). Fixed with D24 (`a24315c`).
+- **The private key was printed.** Certificate generation wrote the
+  private key PEM to stdout, along with other output D3 did not list.
+  Every print outside demo `main()` functions was removed (`48d8166`).
+- **Not fixed:** `H3Connection.sendRequest` and `sendResponse` write only
+  as much of `body` as the stream's flow-control window allows (256 KiB
+  by default) and silently drop the rest. Callers must write larger bodies
+  with `streamSend` as credit arrives.
 
 ## D1. ServerHello random comes from the clock
 
