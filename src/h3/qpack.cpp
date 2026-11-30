@@ -20,17 +20,77 @@ struct HuffmanCode {
 
 constexpr size_t kEos = 256;
 
-// Decoding table: for each code length, (code, symbol) pairs sorted by code.
-struct Decoder {
-  std::array<std::vector<std::pair<uint32_t, uint16_t>>, 31> by_len;
-  Decoder() {
-    for (size_t sym = 0; sym < 257; ++sym) by_len[kHuffmanCodes[sym].bits].emplace_back(kHuffmanCodes[sym].code, sym);
-    for (auto& v : by_len) std::sort(v.begin(), v.end());
+// Decoding state machine, 4 bits per step (as in nghttp2). States are the
+// 256 internal nodes of the code tree; a step emits at most one symbol,
+// since no code is shorter than 5 bits.
+struct NibbleDecoder {
+  struct Step {
+    uint8_t next;
+    uint8_t emit;  // 1 when `sym` is produced
+    uint8_t sym;
+    uint8_t fail;  // EOS decoded (RFC 7541 section 5.2)
+  };
+  std::array<std::array<Step, 16>, 256> steps{};
+  // Whether input may end in this state: at the root, or within the
+  // padding, which is fewer than 8 bits and a prefix of EOS (all ones).
+  std::array<uint8_t, 256> accept{};
+
+  NibbleDecoder() {
+    std::vector<std::array<int, 2>> child(1, {-1, -1});
+    std::vector<int> sym_of(1, -1);
+    std::vector<int> depth(1, 0);
+    std::vector<uint8_t> ones(1, 1);
+    for (size_t sym = 0; sym < 257; ++sym) {
+      const HuffmanCode& hc = kHuffmanCodes[sym];
+      int node = 0;
+      for (int i = hc.bits - 1; i >= 0; --i) {
+        const int b = static_cast<int>((hc.code >> i) & 1u);
+        if (child[static_cast<size_t>(node)][static_cast<size_t>(b)] < 0) {
+          child.push_back({-1, -1});
+          sym_of.push_back(-1);
+          depth.push_back(depth[static_cast<size_t>(node)] + 1);
+          ones.push_back(static_cast<uint8_t>(ones[static_cast<size_t>(node)] && b == 1));
+          child[static_cast<size_t>(node)][static_cast<size_t>(b)] = static_cast<int>(child.size() - 1);
+        }
+        node = child[static_cast<size_t>(node)][static_cast<size_t>(b)];
+      }
+      sym_of[static_cast<size_t>(node)] = static_cast<int>(sym);
+    }
+    std::vector<int> state(child.size(), -1);
+    std::vector<int> nodes;
+    for (size_t n = 0; n < child.size(); ++n) {
+      if (sym_of[n] < 0) {
+        state[n] = static_cast<int>(nodes.size());
+        nodes.push_back(static_cast<int>(n));
+      }
+    }
+    for (size_t si = 0; si < nodes.size(); ++si) {
+      const auto n = static_cast<size_t>(nodes[si]);
+      accept[si] = static_cast<uint8_t>(n == 0 || (ones[n] && depth[n] <= 7));
+      for (unsigned x = 0; x < 16; ++x) {
+        Step st{};
+        size_t cur = n;
+        for (int k = 3; k >= 0; --k) {
+          cur = static_cast<size_t>(child[cur][(x >> k) & 1u]);
+          if (sym_of[cur] >= 0) {
+            if (sym_of[cur] == static_cast<int>(kEos)) {
+              st.fail = 1;
+              break;
+            }
+            st.emit = 1;
+            st.sym = static_cast<uint8_t>(sym_of[cur]);
+            cur = 0;
+          }
+        }
+        st.next = static_cast<uint8_t>(st.fail ? 0 : state[cur]);
+        steps[si][x] = st;
+      }
+    }
   }
 };
 
-const Decoder& decoder() {
-  static const Decoder d;
+const NibbleDecoder& decoder() {
+  static const NibbleDecoder d;
   return d;
 }
 
@@ -77,18 +137,39 @@ struct StaticMatch {
   bool full;
 };
 std::optional<StaticMatch> find_static(std::string_view name, std::string_view value) noexcept {
-  // Entries by name, built once (the table has 99 entries, a few names repeat).
-  static const auto index = [] {
-    std::unordered_map<std::string_view, std::vector<uint8_t>> m;
-    for (size_t i = 0; i < std::size(kStaticTable); ++i) m[kStaticTable[i].name].push_back(static_cast<uint8_t>(i));
-    return m;
+  // Entries by name in an open-addressed table built once (99 entries, 61
+  // distinct names, at most 14 entries per name).
+  struct Slot {
+    std::string_view name;
+    std::array<uint8_t, 16> idx;
+    uint8_t n = 0;
+  };
+  static constexpr size_t kSlots = 256;
+  auto hash = [](std::string_view s) noexcept {
+    uint32_t h = 2166136261u;
+    for (char c : s) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    return h & (kSlots - 1);
+  };
+  static const auto table = [&] {
+    std::array<Slot, kSlots> t{};
+    for (size_t i = 0; i < std::size(kStaticTable); ++i) {
+      const std::string_view n = kStaticTable[i].name;
+      size_t h = hash(n);
+      while (t[h].n != 0 && t[h].name != n) h = (h + 1) & (kSlots - 1);
+      t[h].name = n;
+      t[h].idx[t[h].n++] = static_cast<uint8_t>(i);
+    }
+    return t;
   }();
-  const auto it = index.find(name);
-  if (it == index.end()) return std::nullopt;
-  for (uint8_t i : it->second) {
-    if (kStaticTable[i].value == value) return StaticMatch{i, true};
+  for (size_t h = hash(name);; h = (h + 1) & (kSlots - 1)) {
+    const Slot& s = table[h];
+    if (s.n == 0) return std::nullopt;
+    if (s.name != name) continue;
+    for (size_t k = 0; k < s.n; ++k) {
+      if (kStaticTable[s.idx[k]].value == value) return StaticMatch{s.idx[k], true};
+    }
+    return StaticMatch{s.idx[0], false};
   }
-  return StaticMatch{it->second.front(), false};
 }
 
 }  // namespace
@@ -122,27 +203,21 @@ Status huffman_encode(std::string_view s, Writer& w) noexcept {
 }
 
 Status huffman_decode(Bytes in, std::string& out, size_t max_len) noexcept {
-  const Decoder& d = decoder();
-  uint32_t code = 0;
-  unsigned len = 0;
+  const NibbleDecoder& d = decoder();
   const size_t start = out.size();
+  uint8_t state = 0;
   for (uint8_t byte : in) {
-    for (int bit = 7; bit >= 0; --bit) {
-      code = (code << 1) | ((byte >> bit) & 1u);
-      ++len;
-      if (len > 30) return fail(Error::InvalidFrame);
-      const auto& table = d.by_len[len];
-      const auto it = std::lower_bound(table.begin(), table.end(), std::pair<uint32_t, uint16_t>{code, 0});
-      if (it == table.end() || it->first != code) continue;
-      if (it->second == kEos) return fail(Error::InvalidFrame);  // RFC 7541 section 5.2
-      if (out.size() - start >= max_len) return fail(Error::InvalidFrame);
-      out.push_back(static_cast<char>(it->second));
-      code = 0;
-      len = 0;
+    for (const unsigned nibble : {static_cast<unsigned>(byte >> 4), static_cast<unsigned>(byte & 0x0f)}) {
+      const NibbleDecoder::Step& st = d.steps[state][nibble];
+      if (st.fail) return fail(Error::InvalidFrame);
+      if (st.emit) {
+        if (out.size() - start >= max_len) return fail(Error::InvalidFrame);
+        out.push_back(static_cast<char>(st.sym));
+      }
+      state = st.next;
     }
   }
-  // Padding: fewer than 8 bits, all ones (a prefix of EOS).
-  if (len > 7 || code != (1u << len) - 1) return fail(Error::InvalidFrame);
+  if (!d.accept[state]) return fail(Error::InvalidFrame);
   return {};
 }
 
@@ -292,18 +367,51 @@ static Result<std::vector<Header>> decode_lines(Reader& r, const DynamicTable* t
 
 namespace {
 
+// RFC 9204 section 4.1.1 prefixed integer, appended in place.
 void append_prefix_int(std::vector<uint8_t>& out, uint64_t v, uint8_t first, unsigned prefix_bits) {
-  std::array<uint8_t, 16> buf{};
-  Writer w(buf);
-  (void)encode_prefix_int(w, v, first, prefix_bits);
-  out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(w.offset()));
+  const uint64_t max = (uint64_t{1} << prefix_bits) - 1;
+  if (v < max) {
+    out.push_back(static_cast<uint8_t>(first | v));
+    return;
+  }
+  out.push_back(static_cast<uint8_t>(first | max));
+  v -= max;
+  while (v >= 128) {
+    out.push_back(static_cast<uint8_t>((v & 0x7f) | 0x80));
+    v >>= 7;
+  }
+  out.push_back(static_cast<uint8_t>(v));
 }
 
+// Huffman-encodes `s` into exactly huffman_encoded_len(s) bytes at `p`.
+void huffman_encode_raw(std::string_view s, uint8_t* p) noexcept {
+  uint64_t acc = 0;
+  unsigned nbits = 0;
+  for (char c : s) {
+    const HuffmanCode& hc = kHuffmanCodes[static_cast<uint8_t>(c)];
+    acc = (acc << hc.bits) | hc.code;
+    nbits += hc.bits;
+    while (nbits >= 8) {
+      nbits -= 8;
+      *p++ = static_cast<uint8_t>(acc >> nbits);
+    }
+    acc &= (uint64_t{1} << nbits) - 1;
+  }
+  if (nbits) *p = static_cast<uint8_t>((acc << (8 - nbits)) | ((1u << (8 - nbits)) - 1));
+}
+
+// A string literal (Huffman-coded when shorter), appended in place.
 void append_string(std::vector<uint8_t>& out, std::string_view s, uint8_t first, unsigned prefix_bits) {
-  std::vector<uint8_t> buf(s.size() + 16);
-  Writer w(buf);
-  (void)encode_string(w, s, first, prefix_bits);
-  out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(w.offset()));
+  const size_t huff = huffman_encoded_len(s);
+  if (huff < s.size()) {
+    append_prefix_int(out, huff, static_cast<uint8_t>(first | (1u << prefix_bits)), prefix_bits);
+    const size_t at = out.size();
+    out.resize(at + huff);
+    huffman_encode_raw(s, out.data() + at);
+    return;
+  }
+  append_prefix_int(out, s.size(), first, prefix_bits);
+  out.insert(out.end(), s.begin(), s.end());
 }
 
 // A string inside an encoder-stream instruction. Error::BufferTooShort when
@@ -567,21 +675,22 @@ uint64_t QpackEncoder::evict_limit() const noexcept {
   // RFC 9204 section 2.1.1: only acknowledged entries that no
   // unacknowledged field section references may be evicted.
   uint64_t limit = known_received_;
-  for (const auto& [id, sections] : unacked_) {
-    for (const Section& s : sections) limit = std::min(limit, s.min_ref);
-  }
+  for (const Section& s : unacked_) limit = std::min(limit, s.min_ref);
   return limit;
 }
 
 size_t QpackEncoder::blocking_streams() const noexcept {
+  // Distinct streams with a section the decoder may not be able to decode
+  // yet; few sections block at once (at most the peer's limit).
   size_t n = 0;
-  for (const auto& [id, sections] : unacked_) {
-    for (const Section& s : sections) {
-      if (s.required_insert_count > known_received_) {
-        ++n;
-        break;
-      }
+  for (size_t i = 0; i < unacked_.size(); ++i) {
+    const Section& s = unacked_[i];
+    if (s.required_insert_count <= known_received_) continue;
+    bool counted = false;
+    for (size_t j = 0; j < i && !counted; ++j) {
+      counted = unacked_[j].stream_id == s.stream_id && unacked_[j].required_insert_count > known_received_;
     }
+    if (!counted) ++n;
   }
   return n;
 }
@@ -590,10 +699,8 @@ bool QpackEncoder::may_block(uint64_t stream_id) const noexcept {
   // Section 2.1.2: at most SETTINGS_QPACK_BLOCKED_STREAMS streams may be
   // blocked at once; a stream that already may block costs nothing more.
   if (peer_blocked_ == 0) return false;
-  if (auto it = unacked_.find(stream_id); it != unacked_.end()) {
-    for (const Section& s : it->second) {
-      if (s.required_insert_count > known_received_) return true;
-    }
+  for (const Section& s : unacked_) {
+    if (s.stream_id == stream_id && s.required_insert_count > known_received_) return true;
   }
   return blocking_streams() < peer_blocked_;
 }
@@ -626,7 +733,9 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
     std::string_view name;
     std::string_view value;
   };
-  std::vector<Rep> reps;
+  // Reused across calls: one encoder runs per worker thread at a time.
+  thread_local std::vector<Rep> reps;
+  reps.clear();
   reps.reserve(headers.size());
   // Lower-cased copies of names that had upper case (rare: HTTP/3 field
   // names are lower case). Reserved once, so views into it stay valid.
@@ -635,6 +744,10 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
   uint64_t min_ref = UINT64_MAX;
   bool blocking = false;
   const bool use_table = table_.capacity() >= 32 && peer_max_capacity_ >= 32;
+  // Neither changes while a section is encoded, except the draining index
+  // after an insert.
+  const uint64_t evict = use_table ? evict_limit() : 0;
+  uint64_t drain = use_table ? draining_index() : 0;
   // Whether this section may reference `abs`; records the reference.
   auto reference = [&](uint64_t abs) {
     if (abs >= known_received_ && !blocking) {
@@ -659,17 +772,18 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
       continue;
     }
     if (use_table) {
-      const uint64_t drain = draining_index();
-      if (auto abs = table_.find(name, h.value)) {
-        if (*abs >= drain && reference(*abs)) {
-          reps.push_back({Kind::DynamicIndexed, *abs, {}, {}});
+      const auto found = table_.find(name, h.value);
+      if (found) {
+        if (*found >= drain && reference(*found)) {
+          reps.push_back({Kind::DynamicIndexed, *found, {}, {}});
           continue;
         }
         // A draining entry is copied to the head when there is room.
         const uint64_t size = DynamicTable::entry_size(name, h.value);
-        if (*abs < drain && table_.fits(size, std::min(evict_limit(), min_ref)) && *abs >= table_.first_index()) {
-          append_prefix_int(out_, table_.insert_count() - 1 - *abs, 0x00, 5);  // Duplicate
+        if (*found < drain && table_.fits(size, std::min(evict, min_ref)) && *found >= table_.first_index()) {
+          append_prefix_int(out_, table_.insert_count() - 1 - *found, 0x00, 5);  // Duplicate
           CQ_CHECK(table_.insert(std::string(name), std::string(h.value)));
+          drain = draining_index();
           const uint64_t dup = table_.insert_count() - 1;
           if (reference(dup)) {
             reps.push_back({Kind::DynamicIndexed, dup, {}, {}});
@@ -679,9 +793,8 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
       }
       const uint64_t size = DynamicTable::entry_size(name, h.value);
       // Entries referenced earlier in this section must stay too.
-      const uint64_t limit = std::min(evict_limit(), min_ref);
-      if (!table_.find(name, h.value) && worth_inserting(name) && size <= table_.capacity() / 4 &&
-          seen_before(name, h.value) && table_.fits(size, limit)) {
+      if (!found && worth_inserting(name) && size <= table_.capacity() / 4 && seen_before(name, h.value) &&
+          table_.fits(size, std::min(evict, min_ref))) {
         if (m) {
           append_prefix_int(out_, m->index, 0xc0, 6);  // Insert with static name reference
         } else {
@@ -689,6 +802,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
         }
         append_string(out_, h.value, 0x00, 7);
         CQ_CHECK(table_.insert(std::string(name), std::string(h.value)));
+        drain = draining_index();
         const uint64_t abs = table_.insert_count() - 1;
         if (reference(abs)) {
           reps.push_back({Kind::DynamicIndexed, abs, {}, {}});
@@ -701,7 +815,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
       continue;
     }
     if (use_table) {
-      if (auto abs = table_.find(name, std::nullopt); abs && *abs >= draining_index() && reference(*abs)) {
+      if (auto abs = table_.find(name, std::nullopt); abs && *abs >= drain && reference(*abs)) {
         reps.push_back({Kind::DynamicName, *abs, {}, h.value});
         continue;
       }
@@ -736,7 +850,7 @@ Status QpackEncoder::encode(uint64_t stream_id, std::span<const HeaderRef> heade
         break;
     }
   }
-  if (ric > 0) unacked_[stream_id].push_back(Section{ric, min_ref});
+  if (ric > 0) unacked_.push_back(Section{stream_id, ric, min_ref});
   return {};
 }
 
@@ -751,15 +865,14 @@ Result<size_t> QpackEncoder::parse_instruction(Bytes in) {
   if (first & 0x80) {
     // Section Acknowledgment: the oldest unacknowledged section on the stream.
     CQ_TRY(const uint64_t id, decode_prefix_int(r, 7));
-    auto it = unacked_.find(id);
+    const auto it = std::find_if(unacked_.begin(), unacked_.end(), [id](const Section& s) { return s.stream_id == id; });
     if (it == unacked_.end()) return fail(Error::InvalidFrame);
-    known_received_ = std::max(known_received_, it->second.front().required_insert_count);
-    it->second.pop_front();
-    if (it->second.empty()) unacked_.erase(it);
+    known_received_ = std::max(known_received_, it->required_insert_count);
+    unacked_.erase(it);
   } else if (first & 0x40) {
     // Stream Cancellation.
     CQ_TRY(const uint64_t id, decode_prefix_int(r, 6));
-    unacked_.erase(id);
+    std::erase_if(unacked_, [id](const Section& s) { return s.stream_id == id; });
   } else {
     // Insert Count Increment.
     CQ_TRY(const uint64_t increment, decode_prefix_int(r, 6));

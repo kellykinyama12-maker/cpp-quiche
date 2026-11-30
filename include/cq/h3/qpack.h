@@ -177,6 +177,7 @@ class QpackEncoder {
 
  private:
   struct Section {
+    uint64_t stream_id;
     uint64_t required_insert_count;
     uint64_t min_ref;  // lowest absolute index referenced
   };
@@ -193,7 +194,9 @@ class QpackEncoder {
   uint64_t peer_max_capacity_ = 0;
   uint64_t peer_blocked_ = 0;
   uint64_t known_received_ = 0;
-  std::map<uint64_t, std::deque<Section>> unacked_;
+  // Unacknowledged field sections that reference the table, oldest first.
+  // One per response in flight, so a flat scan beats per-stream nodes.
+  std::vector<Section> unacked_;
   std::unordered_set<std::string> seen_;
   std::vector<uint8_t> pending_;
   std::vector<uint8_t> out_;

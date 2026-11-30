@@ -68,21 +68,24 @@ Result<Stream*> StreamMap::get_or_create(uint64_t id, const wire::TransportParam
   auto stream = std::make_unique<Stream>(id, max_rx, max_tx, local, max_stream_window_, seq_counter_++);
   Stream* s = stream.get();
   streams_.emplace(id, std::move(stream));
-  if (s->is_writable()) set_member(writable_, *s, true);
+  if (s->is_writable()) set_member(writable_, kInWritable, *s, true);
   return s;
 }
 
-void StreamMap::set_member(KeySet& set, const Stream& s, bool on) {
+void StreamMap::set_member(KeySet& set, uint8_t bit, const Stream& s, bool on) {
+  if (((s.member_ & bit) != 0) == on) return;
   if (on) {
     set.insert(key_of(s));
+    s.member_ |= bit;
   } else {
     set.erase(key_of(s));
+    s.member_ &= static_cast<uint8_t>(~bit);
   }
 }
 
-void StreamMap::set_readable(const Stream& s, bool on) { set_member(readable_, s, on); }
-void StreamMap::set_writable(const Stream& s, bool on) { set_member(writable_, s, on); }
-void StreamMap::set_flushable(const Stream& s, bool on) { set_member(flushable_, s, on); }
+void StreamMap::set_readable(const Stream& s, bool on) { set_member(readable_, kInReadable, s, on); }
+void StreamMap::set_writable(const Stream& s, bool on) { set_member(writable_, kInWritable, s, on); }
+void StreamMap::set_flushable(const Stream& s, bool on) { set_member(flushable_, kInFlushable, s, on); }
 
 std::optional<uint64_t> StreamMap::peek_flushable() const noexcept {
   if (flushable_.empty()) return std::nullopt;
@@ -91,16 +94,20 @@ std::optional<uint64_t> StreamMap::peek_flushable() const noexcept {
 
 void StreamMap::rotate_flushable(Stream& s) {
   if (!s.incremental_) return;
-  const bool was = flushable_.erase(key_of(s)) != 0;
+  const bool was = (s.member_ & kInFlushable) != 0;
+  if (was) flushable_.erase(key_of(s));
   s.seq_ = seq_counter_++;
   if (was) flushable_.insert(key_of(s));
 }
 
 void StreamMap::set_priority(Stream& s, uint8_t urgency, bool incremental) {
   if (s.urgency_ == urgency && s.incremental_ == incremental) return;
-  const bool r = readable_.erase(key_of(s)) != 0;
-  const bool w = writable_.erase(key_of(s)) != 0;
-  const bool f = flushable_.erase(key_of(s)) != 0;
+  const bool r = (s.member_ & kInReadable) != 0;
+  const bool w = (s.member_ & kInWritable) != 0;
+  const bool f = (s.member_ & kInFlushable) != 0;
+  if (r) readable_.erase(key_of(s));
+  if (w) writable_.erase(key_of(s));
+  if (f) flushable_.erase(key_of(s));
   s.urgency_ = urgency;
   s.incremental_ = incremental;
   if (r) readable_.insert(key_of(s));
@@ -174,9 +181,9 @@ void StreamMap::collect(uint64_t id) {
     uint64_t& next = s.bidi_ ? local_max_bidi_next_ : local_max_uni_next_;
     if (next < wire::kMaxStreamsLimit) ++next;
   }
-  set_member(readable_, s, false);
-  set_member(writable_, s, false);
-  set_member(flushable_, s, false);
+  set_member(readable_, kInReadable, s, false);
+  set_member(writable_, kInWritable, s, false);
+  set_member(flushable_, kInFlushable, s, false);
   almost_full_.erase(id);
   blocked_.erase(id);
   reset_.erase(id);

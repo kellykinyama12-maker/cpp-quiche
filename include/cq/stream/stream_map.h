@@ -6,6 +6,7 @@
 // (`stream.dart`). Unlike the Dart connection (defect D9), stream limits are
 // enforced and collected streams are never recreated.
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +67,9 @@ class Stream {
   bool local_;
   uint8_t urgency_ = kDefaultUrgency;
   bool incremental_ = true;
+  // Which StreamMap scheduling sets hold this stream (StreamMap::kIn*), so
+  // an unchanged membership costs no tree search.
+  mutable uint8_t member_ = 0;
 };
 
 class StreamMap {
@@ -143,10 +147,32 @@ class StreamMap {
   struct KeyLess {
     bool operator()(const Key& a, const Key& b) const noexcept;
   };
-  using KeySet = std::set<Key, KeyLess>;
+  // A sorted vector: a connection schedules few streams at once, so inserts
+  // and erases are short moves with no allocation (a std::set allocated a
+  // node per change, several per request). A stream is in a set at most
+  // once, under its current key.
+  class KeySet {
+   public:
+    void insert(const Key& k) {
+      auto it = std::lower_bound(v_.begin(), v_.end(), k, KeyLess{});
+      if (it == v_.end() || it->id != k.id) v_.insert(it, k);
+    }
+    void erase(const Key& k) {
+      auto it = std::lower_bound(v_.begin(), v_.end(), k, KeyLess{});
+      if (it != v_.end() && it->id == k.id) v_.erase(it);
+    }
+    auto begin() const noexcept { return v_.begin(); }
+    auto end() const noexcept { return v_.end(); }
+    bool empty() const noexcept { return v_.empty(); }
+    size_t size() const noexcept { return v_.size(); }
+
+   private:
+    std::vector<Key> v_;
+  };
 
   static Key key_of(const Stream& s) noexcept { return Key{s.urgency_, s.incremental_, s.seq_, s.id_}; }
-  static void set_member(KeySet& set, const Stream& s, bool on);
+  static constexpr uint8_t kInReadable = 1, kInWritable = 2, kInFlushable = 4;
+  static void set_member(KeySet& set, uint8_t bit, const Stream& s, bool on);
 
   std::unordered_map<uint64_t, std::unique_ptr<Stream>> streams_;
   // Collected stream sequence numbers (id >> 2), per stream type (id & 3).
